@@ -152,16 +152,23 @@ bool pickFreePath(char* out, size_t outLen, const char* stem) {
 
 }  // namespace
 
+bool tryMount(uint32_t hz) {
+  if (SD.begin(kPinSdCs, gSd, hz)) {
+    SD.mkdir("/sstv");
+    return true;
+  }
+  return false;
+}
+
 bool storageBegin() {
   gSd.begin(kPinSdSck, kPinSdMiso, kPinSdMosi, kPinSdCs);
   pinMode(kPinSdCs, OUTPUT);
   digitalWrite(kPinSdCs, HIGH);
-  gReady = SD.begin(kPinSdCs, gSd, 20000000);
+  gReady = tryMount(20000000);
   if (!gReady) {
-    gReady = SD.begin(kPinSdCs, gSd, 4000000);
+    gReady = tryMount(4000000);
   }
   if (gReady) {
-    SD.mkdir("/sstv");
     Serial.println("SD card mounted");
   } else {
     Serial.println("SD card not found");
@@ -171,6 +178,36 @@ bool storageBegin() {
 
 bool storageReady() {
   return gReady;
+}
+
+bool storagePoll(bool allowMount) {
+  static uint32_t lastMs = 0;
+  const uint32_t now = millis();
+  // Absent cards: retry about 1 Hz. Present: probe a bit faster for removal.
+  const uint32_t interval = gReady ? 700u : 1000u;
+  if (static_cast<uint32_t>(now - lastMs) < interval) {
+    return false;
+  }
+  lastMs = now;
+
+  const bool was = gReady;
+  if (gReady) {
+    File root = SD.open("/");
+    if (!root) {
+      SD.end();
+      gReady = false;
+      Serial.println("SD card removed");
+    } else {
+      root.close();
+    }
+  } else if (allowMount) {
+    // Hot-plug mount at the safer SPI rate; speed isn't critical for listing.
+    if (tryMount(4000000)) {
+      gReady = true;
+      Serial.println("SD card mounted");
+    }
+  }
+  return was != gReady;
 }
 
 bool makeImagePath(char* out, size_t outLen) {

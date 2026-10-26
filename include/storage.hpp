@@ -10,6 +10,10 @@ struct AudioFileInfo {
 
 bool storageBegin();
 bool storageReady();
+// Poll for hotplug. CYD has no card-detect pin, so this probes the bus.
+// Returns true when mounted/unmounted state changes. Pass allowMount=false
+// while a decode/file read is in progress so we only notice removals.
+bool storagePoll(bool allowMount = true);
 
 // /sstv/SSTV_YYYYMMDD_HHMMSS.bmp when GPS time is valid, otherwise
 // /sstv/SSTV_0001.bmp and the next free number.

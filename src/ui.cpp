@@ -111,6 +111,7 @@ MeterMark idleMeter;
 MeterMark audioMeter;
 int idlePct = -1;
 bool idleClip = false;
+bool idleSdReady = false;
 char idleStatus[48] = {0};
 int audioPct = -1;
 bool audioClip = false;
@@ -122,6 +123,7 @@ void present(bool = false) {}
 
 void enterIdle();
 void enterSettings();
+void leaveImageView();
 void showSplash();
 
 void handleSerialChar(char c) {
@@ -490,6 +492,10 @@ void handleEvent(const PipeEvent& ev) {
   }
   if (ev.kind == PipeKind::End) {
     settleImage(true);
+    // No file was opened when the card is missing — say so explicitly.
+    if (!toast[0] && emitted > 0 && !storageReady()) {
+      std::snprintf(toast, sizeof(toast), "No SD — not saved");
+    }
     if (toast[0]) {
       toastUntil = millis() + 2500;
     }
@@ -513,7 +519,8 @@ void drawIdle(bool full) {
     d.drawString("AUDIO LEVEL", 12, 78);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
-    d.drawString(storageReady() ? "SD card OK" : "No SD card", 12, 40);
+    idleSdReady = storageReady();
+    d.drawString(idleSdReady ? "SD card OK" : "No SD — can't save", 12, 40);
     d.drawString("0", 16, 200);
     d.drawString("yellow", 90, 200);
     d.drawString("clip", 180, 200);
@@ -555,6 +562,16 @@ void drawIdle(bool full) {
   }
   drawMeter(16, 160, kScreenW - 32, 32, levels.peak, idleMeter);
 
+  const bool sdNow = storageReady();
+  if (sdNow != idleSdReady) {
+    idleSdReady = sdNow;
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kDim, kBg);
+    d.fillRect(12, 40, 200, 12, kBg);
+    d.drawString(idleSdReady ? "SD card OK" : "No SD — can't save", 12, 40);
+    markDirty();
+  }
+
   char status[48];
   gpsLine(status, sizeof(status));
   if (std::strcmp(status, idleStatus) != 0) {
@@ -564,6 +581,22 @@ void drawIdle(bool full) {
     d.fillRect(12, 52, kScreenW - 24, 12, kBg);
     d.drawString(status, 12, 52);
     markDirty();
+  }
+}
+
+void onStorageChanged() {
+  if (screen == Screen::View && !storageReady()) {
+    leaveImageView();
+  }
+  if (screen == Screen::Settings && (tab == Tab::Files || tab == Tab::Images)) {
+    deleteConfirm = false;
+    fileError[0] = 0;
+    if (!storageReady()) {
+      fileCount = 0;
+      fileSel = 0;
+      fileTop = 0;
+    }
+    settingsDrawn = false;
   }
 }
 
@@ -1002,6 +1035,9 @@ void drawListTab(bool images) {
   if (!storageReady()) {
     d.setTextColor(kText, kPanel);
     d.drawString("No SD card", 16, 100);
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kDim, kPanel);
+    d.drawString("Insert a card to save and browse files.", 16, 124);
     markDirty();
     return;
   }
@@ -1436,6 +1472,11 @@ void uiLoop() {
   uiPollSerial();
 
   gpsPoll();
+
+  // No CD pin on the CYD — poll SPI to notice insert/remove.
+  if (storagePoll(!offline.running())) {
+    onStorageChanged();
+  }
 
   PipeEvent ev;
   while (pipelinePoll(ev)) {
