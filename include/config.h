@@ -24,8 +24,12 @@ static constexpr int kPinSdCs = 5;
 
 static constexpr int kPinAudio = 35;  // ADC1 channel 7
 
-// Optional GPS (NEO-6M / 7M / 8M or any 9600 baud NMEA).
-// GPS TX -> GPIO 22, GPS RX -> GPIO 27, GND shared. Leave both open if unused.
+// Optional ATGM336H / NEO-6M GPS on CYD CN1 (UART — not I2C).
+// CN1 silk: GND | GPIO22 | GPIO27 | 3V3
+// Crossed UART (default, tried first @ 9600):
+//   GPS TX → GPIO 22 (ESP RX), GPS RX → GPIO 27 (ESP TX)
+//   GPS VCC → 3V3, GPS GND → GND
+// Firmware auto-tries other bauds, then a TX/RX swap, if this stays quiet.
 static constexpr int kPinGpsRx = 22;
 static constexpr int kPinGpsTx = 27;
 static constexpr int kGpsBaud = 9600;

@@ -28,13 +28,22 @@ radio ---- 1uF ----+---- 1k ---- GPIO 35
 
 Use the headphone jack, start with the volume low, and raise it until the on-screen meter sits in the yellow. The red zone and the CLIP flag mean the ADC is flattening the tone and the picture will tear.
 
-Optional GPS (9600 baud NMEA), leave disconnected if you do not have one:
+Optional **ATGM336H** (or NEO-6M) GPS plugs into the CYD **CN1** header. That
+port is often described as I2C, but these modules talk **UART NMEA**, not I2C:
 
-- GPS TX → GPIO 22
-- GPS RX → GPIO 27
-- GND shared
+| GPS pin | CYD CN1 |
+|--------:|---------|
+| GND | GND |
+| TX | GPIO 22 |
+| RX | GPIO 27 |
+| VCC | 3V3 |
 
-With a valid GPS clock, files are named `SSTV_YYYYMMDD_HHMMSS.bmp`. Otherwise they are `SSTV_0001.bmp`, `SSTV_0002.bmp`, and so on, under `/sstv` on the card. A decode that is stopped early still writes a valid BMP of the lines received.
+UART must cross (module TX → ESP RX on 22). Boot tries **9600 + that pin map
+first**; other bauds and a TX/RX swap are only fallbacks. The module LED only
+means power. A time fix needs sky view (often under a minute outdoors). Idle
+shows GPS time when locked, or a wiring/fix hint otherwise.
+
+With a valid GPS clock, files are named `SSTV_YYYYMMDD_HHMMSSZ.bmp` (UTC). Otherwise they are `SSTV_0001.bmp`, `SSTV_0002.bmp`, and so on, under `/sstv` on the card. A decode that is stopped early still writes a valid BMP of the lines received.
 
 The SD slot is the board’s VSPI socket (CS GPIO 5). Format the card FAT32.
 

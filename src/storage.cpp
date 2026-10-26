@@ -211,14 +211,15 @@ bool storagePoll(bool allowMount) {
 }
 
 bool makeImagePath(char* out, size_t outLen) {
-  if (!gReady || !out || outLen < 28) {
+  // /sstv/SSTV_YYYYMMDD_HHMMSSZ.bmp (+ optional _N) needs ~36 chars.
+  if (!gReady || !out || outLen < 36) {
     return false;
   }
   SD.mkdir("/sstv");
   int year, month, day, hour, minute, second;
   if (gpsClock(year, month, day, hour, minute, second)) {
     char stem[48];
-    std::snprintf(stem, sizeof(stem), "/sstv/SSTV_%04d%02d%02d_%02d%02d%02d", year, month, day, hour, minute,
+    std::snprintf(stem, sizeof(stem), "/sstv/SSTV_%04d%02d%02d_%02d%02d%02dZ", year, month, day, hour, minute,
                   second);
     if (pickFreePath(out, outLen, stem)) {
       return true;

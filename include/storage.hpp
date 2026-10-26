@@ -15,7 +15,7 @@ bool storageReady();
 // while a decode/file read is in progress so we only notice removals.
 bool storagePoll(bool allowMount = true);
 
-// /sstv/SSTV_YYYYMMDD_HHMMSS.bmp when GPS time is valid, otherwise
+// /sstv/SSTV_YYYYMMDD_HHMMSSZ.bmp when GPS UTC time is valid, otherwise
 // /sstv/SSTV_0001.bmp and the next free number.
 bool makeImagePath(char* out, size_t outLen);
 

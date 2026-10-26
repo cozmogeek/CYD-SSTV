@@ -273,10 +273,12 @@ void gpsLine(char* out, size_t n) {
   int year, month, day, hour, minute, second;
   if (gpsClock(year, month, day, hour, minute, second)) {
     std::snprintf(out, n, "GPS %02d:%02d:%02d UTC", hour, minute, second);
-  } else if (gpsChars() > 8) {
-    std::snprintf(out, n, "GPS waiting for time");
+  } else if (gpsLinkUp()) {
+    // Serial link OK; time fix needs satellites (indoors is often slow/impossible).
+    std::snprintf(out, n, "GPS no fix — try outdoors");
   } else {
-    std::snprintf(out, n, "No GPS — numbered files");
+    // No NMEA bytes at all — not an indoor-sky problem; wiring/baud.
+    std::snprintf(out, n, "GPS no data — swap TX/RX?");
   }
 }
 
