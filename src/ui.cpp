@@ -68,9 +68,10 @@ constexpr int kListX = 8;
 constexpr int kListW = 214;
 constexpr int kBtnX = 230;
 constexpr int kBtnW = 82;
-constexpr int kListRows = 7;
-constexpr int kListRowH = 22;
-constexpr int kListTop = 78;
+// Fill from just below the tab seam to the bottom of the panel.
+constexpr int kListTop = 72;
+constexpr int kListRowH = 20;
+constexpr int kListRows = (kScreenH - kListTop - 4) / kListRowH;
 constexpr int kListArrowH = 28;
 constexpr int kListActH = 30;
 constexpr int kMaxListFiles = 64;
@@ -593,8 +594,22 @@ void rescanImages() {
 
 void drawSettingsChrome() {
   auto& d = draw();
+  // Folder-style tabs: rail + seam line; selected tab opens into the panel.
+  constexpr uint16_t kTabRail = kBlack;
+  constexpr uint16_t kTabOff = 0x2945;
+  constexpr uint16_t kTabLine = kCyan;
+  constexpr int kTabY = 40;
+  constexpr int kTabH = 28;
+  constexpr int kSeam = kTabY + kTabH;  // top edge of content panel
+  constexpr int kTabW = 90;
+  constexpr int kGap = 4;
+  const int xs[3] = {6, 6 + kTabW + kGap, 6 + 2 * (kTabW + kGap)};
+  const char* labels[3] = {"Audio", "Files", "Images"};
+  const Tab tabs[3] = {Tab::Audio, Tab::Files, Tab::Images};
+
   d.fillScreen(kPanel);
   d.fillRect(0, 0, kScreenW, 36, kBg);
+  d.fillRect(0, 36, kScreenW, kSeam - 36, kTabRail);
   d.setFont(&fonts::Font2);
   d.setTextColor(kText, kBg);
   d.drawString("Settings", 10, 8);
@@ -602,20 +617,38 @@ void drawSettingsChrome() {
   d.setTextColor(kText, kRed);
   d.drawString("X", kScreenW - 30, 8);
 
-  constexpr uint16_t kTabOff = 0x2945;
-  // Three tabs: Audio | Files | Images (leave room for the X).
-  constexpr int kTabY = 42;
-  constexpr int kTabH = 28;
-  constexpr int kTabW = 88;
-  const int xs[3] = {6, 98, 190};
-  const char* labels[3] = {"Audio", "Files", "Images"};
-  const Tab tabs[3] = {Tab::Audio, Tab::Files, Tab::Images};
+  // Seam across the panel top (broken later under the active tab).
+  d.drawFastHLine(0, kSeam, kScreenW, kTabLine);
+
+  int sel = 0;
   for (int i = 0; i < 3; ++i) {
-    const bool on = tab == tabs[i];
-    d.fillRoundRect(xs[i], kTabY, kTabW, kTabH, 4, on ? kCyan : kTabOff);
-    d.setTextColor(on ? kBlack : kText, on ? kCyan : kTabOff);
-    d.drawString(labels[i], xs[i] + (i == 2 ? 12 : 18), 46);
+    if (tab == tabs[i]) {
+      sel = i;
+    }
   }
+
+  // Inactive tabs sit on the rail behind the seam.
+  for (int i = 0; i < 3; ++i) {
+    if (i == sel) {
+      continue;
+    }
+    d.fillRoundRect(xs[i], kTabY + 4, kTabW, kTabH - 4, 5, kTabOff);
+    d.drawRoundRect(xs[i], kTabY + 4, kTabW, kTabH - 4, 5, 0x39C7);
+    d.setTextColor(kDim, kTabOff);
+    d.drawString(labels[i], xs[i] + (i == 2 ? 14 : 20), kTabY + 10);
+  }
+
+  // Active tab: panel-colored, outline continues the seam around it.
+  const int sx = xs[sel];
+  d.fillRoundRect(sx, kTabY, kTabW, kTabH + 6, 6, kPanel);
+  d.fillRect(sx, kSeam - 1, kTabW, 8, kPanel);  // merge into panel, erase seam
+  d.drawFastVLine(sx, kTabY + 3, kSeam - (kTabY + 3) + 1, kTabLine);
+  d.drawFastVLine(sx + kTabW - 1, kTabY + 3, kSeam - (kTabY + 3) + 1, kTabLine);
+  d.drawFastHLine(sx + 3, kTabY, kTabW - 6, kTabLine);
+  d.drawLine(sx, kTabY + 3, sx + 3, kTabY, kTabLine);
+  d.drawLine(sx + kTabW - 1, kTabY + 3, sx + kTabW - 4, kTabY, kTabLine);
+  d.setTextColor(kText, kPanel);
+  d.drawString(labels[sel], sx + (sel == 2 ? 14 : 20), kTabY + 8);
   markDirty();
 }
 
@@ -964,7 +997,7 @@ void clampListWindow() {
 
 void drawListTab(bool images) {
   auto& d = draw();
-  d.fillRect(0, 76, kScreenW, kScreenH - 76, kPanel);
+  d.fillRect(0, kListTop - 2, kScreenW, kScreenH - (kListTop - 2), kPanel);
   d.setFont(&fonts::Font2);
   if (!storageReady()) {
     d.setTextColor(kText, kPanel);
