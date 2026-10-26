@@ -16,3 +16,6 @@ bool storageReady();
 bool makeImagePath(char* out, size_t outLen);
 
 int listAudioFiles(AudioFileInfo* out, int maxFiles);
+// BMPs under /sstv (newest names last after sort).
+int listImageFiles(AudioFileInfo* out, int maxFiles);
+bool deleteStorageFile(const char* path);

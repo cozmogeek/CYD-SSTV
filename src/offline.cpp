@@ -311,6 +311,9 @@ class SstvPcmOut : public AudioOutput {
   // After a tone-scan seek-back, ignore this many decoder-rate samples so
   // pre-header noise cannot false-trigger mode detect before the real VIS.
   uint32_t syncGateLeft = 0;
+  // HE-AAC with SBR disabled: Helix still reports the SBR output rate (e.g. 48 kHz)
+  // while PCM is the AAC-LC core at half rate ? otherwise SSTV looks like rainbow static.
+  bool halveRate = false;
   int sampleHz = 22050;  // public mirror of protected AudioOutput::hertz
   bool rateLogged = false;
 
@@ -325,6 +328,10 @@ class SstvPcmOut : public AudioOutput {
   bool SetRate(int hz) override {
     if (hz < 1000) {
       hz = 22050;
+    }
+    if (halveRate && hz >= 32000) {
+      Serial.printf("Offline HE-AAC: Helix %d Hz ? core %d Hz (no SBR)\n", hz, hz / 2);
+      hz /= 2;
     }
     hertz = static_cast<uint16_t>(hz);
     sampleHz = hz;
@@ -481,18 +488,40 @@ bool seekWavData(uint32_t byteOffset) {
   return true;
 }
 
+char gWavErr[48] = {0};
+
+bool wavFail(const char* why) {
+  std::snprintf(gWavErr, sizeof(gWavErr), "%s", why ? why : "WAV error");
+  Serial.printf("WAV fail: %s\n", gWavErr);
+  return false;
+}
+
 bool openWav(const char* path) {
+  gWavErr[0] = 0;
+  gWav.open = false;
+  Serial.printf("WAV open: %s\n", path ? path : "(null)");
+  if (!path) {
+    return wavFail("null path");
+  }
   gWav.file = SD.open(path);
   if (!gWav.file) {
-    return false;
+    return wavFail("SD open failed");
   }
+  Serial.printf("WAV size=%lu\n", static_cast<unsigned long>(gWav.file.size()));
   uint8_t hdr[12];
-  if (gWav.file.read(hdr, 12) != 12 || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+  if (gWav.file.read(hdr, 12) != 12) {
     gWav.file.close();
-    return false;
+    return wavFail("short header");
+  }
+  if (std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) {
+    Serial.printf("WAV magic %02x%02x%02x%02x .. %02x%02x%02x%02x\n", hdr[0], hdr[1], hdr[2], hdr[3], hdr[8],
+                  hdr[9], hdr[10], hdr[11]);
+    gWav.file.close();
+    return wavFail("not RIFF/WAVE");
   }
   bool haveFmt = false;
   bool haveData = false;
+  uint16_t audioFormat = 0;
   while (gWav.file.available()) {
     uint8_t chunk[8];
     if (gWav.file.read(chunk, 8) != 8) {
@@ -511,10 +540,11 @@ bool openWav(const char* path) {
       if (size > take) {
         gWav.file.seek(gWav.file.position() + (size - take));
       }
+      audioFormat = rd16(fmt);
       gWav.channels = rd16(fmt + 2);
       gWav.rate = rd32(fmt + 4);
       gWav.bits = rd16(fmt + 14);
-      haveFmt = rd16(fmt) == 1;
+      haveFmt = true;
       if (size & 1) {
         gWav.file.seek(gWav.file.position() + 1);
       }
@@ -529,10 +559,32 @@ bool openWav(const char* path) {
       gWav.file.seek(gWav.file.position() + skip);
     }
   }
-  if (!haveFmt || !haveData || gWav.channels < 1 || gWav.channels > 2 || (gWav.bits != 8 && gWav.bits != 16) ||
-      gWav.rate < 2000 || gWav.rate > 96000) {
+  Serial.printf("WAV fmt=%u rate=%lu ch=%d bits=%d data=%d\n", static_cast<unsigned>(audioFormat),
+                static_cast<unsigned long>(gWav.rate), gWav.channels, gWav.bits, haveData ? 1 : 0);
+  if (!haveFmt) {
     gWav.file.close();
-    return false;
+    return wavFail("no fmt chunk");
+  }
+  if (!haveData) {
+    gWav.file.close();
+    return wavFail("no data chunk");
+  }
+  if (audioFormat != 1) {
+    gWav.file.close();
+    // 3 = IEEE float, which we don't decode.
+    return wavFail(audioFormat == 3 ? "float WAV unsupported" : "need PCM WAV");
+  }
+  if (gWav.channels < 1 || gWav.channels > 2) {
+    gWav.file.close();
+    return wavFail("need mono/stereo");
+  }
+  if (gWav.bits != 8 && gWav.bits != 16) {
+    gWav.file.close();
+    return wavFail("need 8/16-bit");
+  }
+  if (gWav.rate < 2000 || gWav.rate > 96000) {
+    gWav.file.close();
+    return wavFail("bad sample rate");
   }
   gWav.clearBuf();
   resetWavDecodeDsp();
@@ -540,7 +592,8 @@ bool openWav(const char* path) {
   gWav.resampler.reset(static_cast<float>(gWav.rate), sstvSampleRateHz());
   gWav.level.reset();
   gWav.open = true;
-  Serial.printf("WAV %lu Hz, %d ch, %d-bit\n", static_cast<unsigned long>(gWav.rate), gWav.channels, gWav.bits);
+  Serial.printf("WAV ok: %lu Hz, %d ch, %d-bit\n", static_cast<unsigned long>(gWav.rate), gWav.channels,
+                gWav.bits);
   return true;
 }
 
@@ -619,6 +672,7 @@ bool finishWavToneScan() {
 
 bool OfflineJob::beginCompressed(const char* path) {
   stopCompressed();
+  Serial.printf("Offline begin codec=%u path=%s\n", static_cast<unsigned>(codec_), path ? path : "(null)");
   auto* out = new SstvPcmOut();
   out->decoder = &pipelineDecoder();
   out->scout = &gMp3Scout;
@@ -633,6 +687,8 @@ bool OfflineJob::beginCompressed(const char* path) {
     if (!file->isOpen()) {
       delete file;
       stopCompressed();
+      std::snprintf(error_, sizeof(error_), "MP3 SD open failed");
+      Serial.printf("Offline fail: %s\n", error_);
       return false;
     }
     auto* id3 = new AudioFileSourceID3(file);
@@ -647,29 +703,45 @@ bool OfflineJob::beginCompressed(const char* path) {
     pre_ = pre;
     if (!mp3->begin(buf, out)) {
       stopCompressed();
+      std::snprintf(error_, sizeof(error_), "MP3 decoder begin fail");
+      Serial.printf("Offline fail: %s\n", error_);
       return false;
     }
     return true;
   }
 
-  // AAC: raw ADTS (.aac) or demuxed M4A (.m4a).
+  // AAC: raw ADTS (.aac) or demuxed M4A (.m4a / .mp4).
   const char* dot = std::strrchr(path, '.');
-  const bool isM4a = dot && strcasecmp(dot, ".m4a") == 0;
+  const bool isM4a =
+      dot && (strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".mp4") == 0);
   AudioFileSource* file = nullptr;
   if (isM4a) {
     auto* m4a = new AudioFileSourceM4A(path);
     if (!m4a->isOpen()) {
+      const char* why = m4a->lastError();
+      if (why && why[0]) {
+        std::snprintf(error_, sizeof(error_), "%s", why);
+      } else {
+        std::snprintf(error_, sizeof(error_), "M4A open failed");
+      }
+      Serial.printf("Offline fail: %s\n", error_);
       delete m4a;
       stopCompressed();
       return false;
     }
     file = m4a;
     src_ = m4a;
+    if (m4a->sbrWithoutDecoder()) {
+      out->halveRate = true;
+      Serial.println("M4A: HE-AAC/SBR present, using half-rate core PCM");
+    }
   } else {
     auto* sd = new AudioFileSourceSD(path);
     if (!sd->isOpen()) {
       delete sd;
       stopCompressed();
+      std::snprintf(error_, sizeof(error_), "AAC SD open failed");
+      Serial.printf("Offline fail: %s\n", error_);
       return false;
     }
     auto* buf = new AudioFileSourceBuffer(sd, kMp3BufBytes);
@@ -678,12 +750,17 @@ bool OfflineJob::beginCompressed(const char* path) {
     file = buf;
   }
 
+  // SBR disabled in Helix (tools/patch_aac_no_sbr.py) ? decode AAC-LC core only.
+  Serial.printf("AAC init heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
   auto* aac = new AudioGeneratorAAC();
   gen_ = aac;
   if (!aac->begin(file, out)) {
     stopCompressed();
+    std::snprintf(error_, sizeof(error_), "AAC decoder begin fail");
+    Serial.printf("Offline fail: %s\n", error_);
     return false;
   }
+  Serial.printf("AAC begin ok heap=%u\n", static_cast<unsigned>(ESP.getFreeHeap()));
   return true;
 }
 
@@ -752,32 +829,53 @@ bool OfflineJob::start(const char* path) {
   if (dot) {
     if (strcasecmp(dot, ".mp3") == 0) {
       codec_ = Codec::Mp3;
-    } else if (strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0) {
+    } else if (strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0 ||
+               strcasecmp(dot, ".mp4") == 0) {
       codec_ = Codec::Aac;
     }
   }
+  Serial.printf("Offline start: %s codec=%u\n", path_, static_cast<unsigned>(codec_));
 
   if (codec_ != Codec::None) {
     gMp3Scout.reset(sstvSampleRateHz());
     if (!beginCompressed(path_)) {
-      std::snprintf(error_, sizeof(error_), codec_ == Codec::Mp3 ? "Cannot play MP3" : "Cannot play AAC");
+      // beginCompressed already filled error_ with a specific reason.
+      if (error_[0] == 0) {
+        std::snprintf(error_, sizeof(error_), codec_ == Codec::Mp3 ? "Cannot play MP3" : "Cannot play AAC");
+      }
       cleanup(true);
       return false;
     }
     auto* out = static_cast<SstvPcmOut*>(out_);
-    out->mode = OutMode::Scan;
-    out->scout = &gMp3Scout;
+    // AAC/M4A demux+decode is already slow on CYD; one pass from the start.
+    // MP3 keeps the tone scout (needed for faded ISS rips like cupola).
+    if (codec_ == Codec::Aac) {
+      out->mode = OutMode::Decode;
+      out->decoder = &pipelineDecoder();
+      out->scout = nullptr;
+      out->syncGateLeft = 0;
+      stage_ = Stage::Decode;
+      Serial.printf("Offline %s (AAC decode, no tone scan)\n", path_);
+    } else {
+      out->mode = OutMode::Scan;
+      out->scout = &gMp3Scout;
+      Serial.printf("Offline %s (tone scan)\n", path_);
+    }
   } else if (!openWav(path_)) {
-    std::snprintf(error_, sizeof(error_), "Cannot play WAV");
+    if (gWavErr[0]) {
+      std::snprintf(error_, sizeof(error_), "%s", gWavErr);
+    } else {
+      std::snprintf(error_, sizeof(error_), "Cannot play WAV");
+    }
     cleanup(true);
     return false;
   } else {
     gWav.scout.reset(sstvSampleRateHz());
     gWav.resampler.reset(static_cast<float>(gWav.rate), sstvSampleRateHz());
     gWav.level.reset();
+    Serial.printf("Offline %s (tone scan)\n", path_);
   }
   running_ = true;
-  Serial.printf("Offline %s (tone scan)\n", path_);
   return true;
 }
 
@@ -921,12 +1019,14 @@ bool OfflineJob::loop() {
   const bool more = feedSlice();
   if (cancel_ || !more) {
     SstvDecoder& decoder = pipelineDecoder();
-    if (!decoder.inImage() && !cancel_) {
-      Serial.printf("Offline done with no image lock (%s)\n", name_);
-    }
+    const int lines = decoder.currentLine();
     if (decoder.inImage()) {
       decoder.requestStop();
       decoder.feed(0);
+    } else if (!cancel_ && lines <= 0) {
+      Serial.printf("Offline done with no image lock (%s)\n", name_);
+    } else if (!cancel_) {
+      Serial.printf("Offline done (%s, %d lines)\n", name_, lines);
     }
     cleanup(true);
     return false;

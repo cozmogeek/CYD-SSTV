@@ -22,7 +22,13 @@ bool endsWithAudio(const char* name) {
     return false;
   }
   return strcasecmp(dot, ".wav") == 0 || strcasecmp(dot, ".mp3") == 0 ||
-         strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0;
+         strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0 ||
+         strcasecmp(dot, ".mp4") == 0;
+}
+
+bool endsWithBmp(const char* name) {
+  const char* dot = std::strrchr(name, '.');
+  return dot && strcasecmp(dot, ".bmp") == 0;
 }
 
 const char* basenameOf(const char* path) {
@@ -30,12 +36,15 @@ const char* basenameOf(const char* path) {
   return slash ? slash + 1 : path;
 }
 
-void consider(AudioFileInfo* out, int maxFiles, int& count, const char* dir, const char* rawName) {
+using NameFilter = bool (*)(const char*);
+
+void consider(AudioFileInfo* out, int maxFiles, int& count, const char* dir, const char* rawName,
+              NameFilter filter) {
   if (!rawName || count >= maxFiles) {
     return;
   }
   const char* base = basenameOf(rawName);
-  if (base[0] == 0 || base[0] == '.' || !endsWithAudio(base)) {
+  if (base[0] == 0 || base[0] == '.' || !filter(base)) {
     return;
   }
   AudioFileInfo& slot = out[count];
@@ -50,7 +59,7 @@ void consider(AudioFileInfo* out, int maxFiles, int& count, const char* dir, con
   count += 1;
 }
 
-void scanDir(AudioFileInfo* out, int maxFiles, int& count, const char* dir) {
+void scanDir(AudioFileInfo* out, int maxFiles, int& count, const char* dir, NameFilter filter) {
   File folder = SD.open(dir);
   if (!folder || !folder.isDirectory()) {
     if (folder) {
@@ -64,7 +73,7 @@ void scanDir(AudioFileInfo* out, int maxFiles, int& count, const char* dir) {
       break;
     }
     if (!entry.isDirectory()) {
-      consider(out, maxFiles, count, dir, entry.name());
+      consider(out, maxFiles, count, dir, entry.name(), filter);
     }
     entry.close();
     if (count >= maxFiles) {
@@ -72,6 +81,18 @@ void scanDir(AudioFileInfo* out, int maxFiles, int& count, const char* dir) {
     }
   }
   folder.close();
+}
+
+void sortByName(AudioFileInfo* out, int count) {
+  for (int i = 1; i < count; ++i) {
+    AudioFileInfo key = out[i];
+    int j = i;
+    while (j > 0 && strcasecmp(out[j - 1].name, key.name) > 0) {
+      out[j] = out[j - 1];
+      j -= 1;
+    }
+    out[j] = key;
+  }
 }
 
 // Parse SSTV_<digits>.bmp → number, else 0. Ignores GPS timestamp names.
@@ -181,17 +202,29 @@ int listAudioFiles(AudioFileInfo* out, int maxFiles) {
     return 0;
   }
   int count = 0;
-  scanDir(out, maxFiles, count, "/");
-  scanDir(out, maxFiles, count, "/audio");
-  scanDir(out, maxFiles, count, "/sstv");
-  for (int i = 1; i < count; ++i) {
-    AudioFileInfo key = out[i];
-    int j = i;
-    while (j > 0 && strcasecmp(out[j - 1].name, key.name) > 0) {
-      out[j] = out[j - 1];
-      j -= 1;
-    }
-    out[j] = key;
-  }
+  scanDir(out, maxFiles, count, "/", endsWithAudio);
+  scanDir(out, maxFiles, count, "/audio", endsWithAudio);
+  scanDir(out, maxFiles, count, "/sstv", endsWithAudio);
+  sortByName(out, count);
   return count;
+}
+
+int listImageFiles(AudioFileInfo* out, int maxFiles) {
+  if (!gReady || !out || maxFiles <= 0) {
+    return 0;
+  }
+  int count = 0;
+  scanDir(out, maxFiles, count, "/sstv", endsWithBmp);
+  sortByName(out, count);
+  return count;
+}
+
+bool deleteStorageFile(const char* path) {
+  if (!gReady || !path || path[0] == 0) {
+    return false;
+  }
+  if (!SD.exists(path)) {
+    return false;
+  }
+  return SD.remove(path);
 }

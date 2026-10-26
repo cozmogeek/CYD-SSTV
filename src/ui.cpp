@@ -10,8 +10,10 @@
 #include "storage.hpp"
 
 #include <Arduino.h>
+#include <SD.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -26,8 +28,8 @@ constexpr uint16_t kRed = 0xF800;
 constexpr uint16_t kCyan = 0x07FF;
 constexpr uint16_t kBlack = 0x0000;
 
-enum class Screen : uint8_t { Idle, Decode, Settings };
-enum class Tab : uint8_t { Audio, Files };
+enum class Screen : uint8_t { Idle, Decode, Settings, View };
+enum class Tab : uint8_t { Audio, Files, Images };
 
 LGFX tft;
 BmpWriter bmp;
@@ -42,6 +44,15 @@ bool idleDrawn = false;
 bool settingsDrawn = false;
 bool wasDown = false;
 uint32_t lastTapMs = 0;
+
+// Fullscreen BMP viewer (Images tab).
+bool viewTouching = false;
+bool viewMoved = false;
+int16_t viewStartX = 0;
+int16_t viewStartY = 0;
+int16_t viewLastX = 0;
+int16_t viewLastY = 0;
+uint32_t viewGestureAt = 0;
 
 bool holding = false;
 bool stopPainted = false;
@@ -527,14 +538,29 @@ void drawIdle(bool full) {
   }
 }
 
-void rescanFiles() {
-  fileCount = listAudioFiles(files, 36);
+void clampFileSel() {
   if (fileSel >= fileCount) {
     fileSel = fileCount > 0 ? fileCount - 1 : 0;
+  }
+  if (fileSel < 0) {
+    fileSel = 0;
   }
   if (fileTop > fileSel) {
     fileTop = fileSel;
   }
+  if (fileCount == 0) {
+    fileTop = 0;
+  }
+}
+
+void rescanFiles() {
+  fileCount = listAudioFiles(files, 36);
+  clampFileSel();
+}
+
+void rescanImages() {
+  fileCount = listImageFiles(files, 36);
+  clampFileSel();
 }
 
 void drawSettingsChrome() {
@@ -548,16 +574,283 @@ void drawSettingsChrome() {
   d.setTextColor(kText, kRed);
   d.drawString("X", kScreenW - 30, 8);
 
-  const bool audio = tab == Tab::Audio;
   constexpr uint16_t kTabOff = 0x2945;
-  d.fillRoundRect(8, 42, 108, 28, 4, audio ? kCyan : kTabOff);
-  d.fillRoundRect(124, 42, 108, 28, 4, audio ? kTabOff : kCyan);
-  // Selected: dark on cyan. Idle: white on grey (black was unreadable).
-  d.setTextColor(audio ? kBlack : kText, audio ? kCyan : kTabOff);
-  d.drawString("Audio", 36, 46);
-  d.setTextColor(audio ? kText : kBlack, audio ? kTabOff : kCyan);
-  d.drawString("Files", 152, 46);
+  // Three tabs: Audio | Files | Images (leave room for the X).
+  constexpr int kTabY = 42;
+  constexpr int kTabH = 28;
+  constexpr int kTabW = 88;
+  const int xs[3] = {6, 98, 190};
+  const char* labels[3] = {"Audio", "Files", "Images"};
+  const Tab tabs[3] = {Tab::Audio, Tab::Files, Tab::Images};
+  for (int i = 0; i < 3; ++i) {
+    const bool on = tab == tabs[i];
+    d.fillRoundRect(xs[i], kTabY, kTabW, kTabH, 4, on ? kCyan : kTabOff);
+    d.setTextColor(on ? kBlack : kText, on ? kCyan : kTabOff);
+    d.drawString(labels[i], xs[i] + (i == 2 ? 12 : 18), 46);
+  }
   markDirty();
+}
+
+uint16_t rgb888to565(uint8_t r, uint8_t g, uint8_t b) {
+  return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+// Stream a 24-bit BMP (top-down or bottom-up) scaled to fit the panel.
+bool drawBmpScaled(const char* path) {
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    return false;
+  }
+  uint8_t hdr[54];
+  if (f.read(hdr, 54) != 54 || hdr[0] != 'B' || hdr[1] != 'M') {
+    f.close();
+    return false;
+  }
+  const uint32_t dataOff = static_cast<uint32_t>(hdr[10] | (hdr[11] << 8) | (hdr[12] << 16) | (hdr[13] << 24));
+  const int32_t width = static_cast<int32_t>(hdr[18] | (hdr[19] << 8) | (hdr[20] << 16) | (hdr[21] << 24));
+  int32_t heightSigned =
+      static_cast<int32_t>(hdr[22] | (hdr[23] << 8) | (hdr[24] << 16) | (hdr[25] << 24));
+  const uint16_t bpp = static_cast<uint16_t>(hdr[28] | (hdr[29] << 8));
+  if (width < 1 || width > 640 || bpp != 24) {
+    f.close();
+    return false;
+  }
+  const bool topDown = heightSigned < 0;
+  const int height = heightSigned < 0 ? -heightSigned : heightSigned;
+  if (height < 1 || height > 640) {
+    f.close();
+    return false;
+  }
+  const uint32_t stride = (static_cast<uint32_t>(width) * 3u + 3u) & ~3u;
+  if (stride > 2048) {
+    f.close();
+    return false;
+  }
+
+  float scale = static_cast<float>(kScreenW) / static_cast<float>(width);
+  const float scaleH = static_cast<float>(kScreenH) / static_cast<float>(height);
+  if (scaleH < scale) {
+    scale = scaleH;
+  }
+  int dw = static_cast<int>(static_cast<float>(width) * scale + 0.5f);
+  int dh = static_cast<int>(static_cast<float>(height) * scale + 0.5f);
+  if (dw < 1) {
+    dw = 1;
+  }
+  if (dh < 1) {
+    dh = 1;
+  }
+  if (dw > kScreenW) {
+    dw = kScreenW;
+  }
+  if (dh > kScreenH) {
+    dh = kScreenH;
+  }
+  const int ox = (kScreenW - dw) / 2;
+  const int oy = (kScreenH - dh) / 2;
+
+  auto& d = draw();
+  d.fillScreen(kBlack);
+  static uint8_t rowBuf[2048];
+  static uint16_t line565[320];
+  tft.setSwapBytes(true);
+  for (int dy = 0; dy < dh; ++dy) {
+    int sy = (dy * height) / dh;
+    if (sy >= height) {
+      sy = height - 1;
+    }
+    if (!topDown) {
+      sy = height - 1 - sy;
+    }
+    if (!f.seek(dataOff + static_cast<uint32_t>(sy) * stride) || f.read(rowBuf, stride) != static_cast<int>(stride)) {
+      break;
+    }
+    for (int dx = 0; dx < dw; ++dx) {
+      int sx = (dx * width) / dw;
+      if (sx >= width) {
+        sx = width - 1;
+      }
+      const uint8_t b = rowBuf[sx * 3 + 0];
+      const uint8_t g = rowBuf[sx * 3 + 1];
+      const uint8_t r = rowBuf[sx * 3 + 2];
+      line565[dx] = rgb888to565(r, g, b);
+    }
+    tft.pushImage(ox, oy + dy, dw, 1, line565);
+  }
+  tft.setSwapBytes(false);
+  f.close();
+  markDirty();
+  return true;
+}
+
+void drawTrashIcon(lgfx::LovyanGFX& d, int cx, int cy) {
+  // Simple trash can: lid + body + vertical slits.
+  d.fillRect(cx - 7, cy - 9, 14, 2, kText);
+  d.fillRect(cx - 3, cy - 11, 6, 2, kText);
+  d.fillRect(cx - 6, cy - 6, 12, 14, kText);
+  d.fillRect(cx - 4, cy - 4, 2, 10, kRed);
+  d.fillRect(cx - 1, cy - 4, 2, 10, kRed);
+  d.fillRect(cx + 2, cy - 4, 2, 10, kRed);
+}
+
+void drawImageViewerChrome() {
+  auto& d = draw();
+  // Trash (top-left) and close (top-right).
+  d.fillRoundRect(4, 4, 32, 24, 4, kRed);
+  drawTrashIcon(d, 20, 16);
+  d.fillRoundRect(kScreenW - 36, 4, 32, 24, 4, kRed);
+  d.setFont(&fonts::Font2);
+  d.setTextColor(kText, kRed);
+  d.drawString("X", kScreenW - 26, 6);
+
+  // Filename bar along the bottom.
+  d.fillRect(0, kScreenH - 22, kScreenW, 22, kBg);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kText, kBg);
+  char shown[40];
+  const char* name = (fileSel >= 0 && fileSel < fileCount) ? files[fileSel].name : "";
+  const size_t nameLen = std::strlen(name);
+  if (nameLen < sizeof(shown)) {
+    std::snprintf(shown, sizeof(shown), "%s", name);
+  } else {
+    const char* dot = std::strrchr(name, '.');
+    const size_t extLen = (dot && dot > name) ? std::strlen(dot) : 0;
+    if (extLen > 0 && extLen + 2 < sizeof(shown)) {
+      const size_t stemMax = sizeof(shown) - 1 - extLen - 1;
+      std::snprintf(shown, sizeof(shown), "%.*s~%s", static_cast<int>(stemMax), name, dot);
+    } else {
+      std::snprintf(shown, sizeof(shown), "%s", name);
+    }
+  }
+  d.drawString(shown, 6, kScreenH - 16);
+  markDirty();
+}
+
+bool showSelectedImage() {
+  if (fileCount <= 0 || fileSel < 0 || fileSel >= fileCount) {
+    return false;
+  }
+  if (!drawBmpScaled(files[fileSel].path)) {
+    return false;
+  }
+  drawImageViewerChrome();
+  return true;
+}
+
+void leaveImageView() {
+  screen = Screen::Settings;
+  tab = Tab::Images;
+  settingsDrawn = false;
+}
+
+void deleteViewedImage() {
+  if (fileCount <= 0 || fileSel < 0 || fileSel >= fileCount) {
+    leaveImageView();
+    return;
+  }
+  const bool wasLast = (fileSel >= fileCount - 1);
+  if (!deleteStorageFile(files[fileSel].path)) {
+    std::snprintf(fileError, sizeof(fileError), "Delete failed");
+    leaveImageView();
+    return;
+  }
+  // After removal, the former next slides into this index; wrap last → first.
+  const int keepSel = wasLast ? 0 : fileSel;
+  rescanImages();
+  if (fileCount == 0) {
+    fileError[0] = 0;
+    leaveImageView();
+    return;
+  }
+  fileSel = keepSel;
+  clampFileSel();
+  viewTouching = false;
+  viewMoved = false;
+  if (!showSelectedImage()) {
+    std::snprintf(fileError, sizeof(fileError), "Cannot open image");
+    leaveImageView();
+  }
+}
+
+void enterImageView() {
+  if (fileCount <= 0 || fileSel < 0 || fileSel >= fileCount) {
+    return;
+  }
+  screen = Screen::View;
+  viewTouching = false;
+  viewMoved = false;
+  if (!showSelectedImage()) {
+    leaveImageView();
+    std::snprintf(fileError, sizeof(fileError), "Cannot open image");
+  }
+}
+
+void showAdjacentImage(int delta) {
+  if (fileCount <= 0) {
+    return;
+  }
+  fileSel += delta;
+  if (fileSel < 0) {
+    fileSel = fileCount - 1;
+  } else if (fileSel >= fileCount) {
+    fileSel = 0;
+  }
+  if (!showSelectedImage()) {
+    std::snprintf(fileError, sizeof(fileError), "Cannot open image");
+    leaveImageView();
+  }
+}
+
+void pollImageViewerGesture() {
+  uint16_t tx = 0;
+  uint16_t ty = 0;
+  const bool down = tft.getTouch(&tx, &ty);
+  const uint32_t now = millis();
+  if (down) {
+    if (!viewTouching) {
+      viewTouching = true;
+      viewMoved = false;
+      viewStartX = static_cast<int16_t>(tx);
+      viewStartY = static_cast<int16_t>(ty);
+      viewGestureAt = now;
+    }
+    viewLastX = static_cast<int16_t>(tx);
+    viewLastY = static_cast<int16_t>(ty);
+    if (std::abs(viewLastX - viewStartX) > 14 || std::abs(viewLastY - viewStartY) > 14) {
+      viewMoved = true;
+    }
+    wasDown = true;
+    return;
+  }
+  if (!viewTouching) {
+    wasDown = false;
+    return;
+  }
+  viewTouching = false;
+  wasDown = false;
+  const int dx = static_cast<int>(viewLastX) - static_cast<int>(viewStartX);
+  const int dy = static_cast<int>(viewLastY) - static_cast<int>(viewStartY);
+  constexpr int kSwipe = 36;
+  if (!viewMoved || (std::abs(dx) < kSwipe && std::abs(dy) < kSwipe)) {
+    // Tap: trash deletes; X closes; elsewhere ignored.
+    if (viewStartY <= 36) {
+      if (viewStartX <= 44) {
+        deleteViewedImage();
+      } else if (viewStartX >= kScreenW - 44) {
+        leaveImageView();
+      }
+    }
+    return;
+  }
+  if (now - viewGestureAt < 80) {
+    return;
+  }
+  // Any strong swipe cycles. Right/down → next; left/up → previous.
+  if (std::abs(dx) >= std::abs(dy)) {
+    showAdjacentImage(dx > 0 ? 1 : -1);
+  } else {
+    showAdjacentImage(dy > 0 ? 1 : -1);
+  }
 }
 
 void drawAudioTab(bool full) {
@@ -598,7 +891,29 @@ void drawAudioTab(bool full) {
   }
 }
 
-void drawFilesTab() {
+void drawFileNameRow(lgfx::LovyanGFX& d, int idx, int y, int listX, int listW) {
+  const bool sel = idx == fileSel;
+  d.fillRoundRect(listX, y, listW, 24, 3, sel ? 0x0451 : 0x18C3);
+  d.setTextColor(kText, sel ? 0x0451 : 0x18C3);
+  char shown[28];
+  const char* name = files[idx].name;
+  const size_t nameLen = std::strlen(name);
+  if (nameLen < sizeof(shown)) {
+    std::snprintf(shown, sizeof(shown), "%s", name);
+  } else {
+    const char* dot = std::strrchr(name, '.');
+    const size_t extLen = (dot && dot > name) ? std::strlen(dot) : 0;
+    if (extLen > 0 && extLen + 2 < sizeof(shown)) {
+      const size_t stemMax = sizeof(shown) - 1 - extLen - 1;
+      std::snprintf(shown, sizeof(shown), "%.*s~%s", static_cast<int>(stemMax), name, dot);
+    } else {
+      std::snprintf(shown, sizeof(shown), "%s", name);
+    }
+  }
+  d.drawString(shown, listX + 6, y + 2);
+}
+
+void drawListTab(bool images) {
   auto& d = draw();
   d.fillRect(0, 76, kScreenW, kScreenH - 76, kPanel);
   d.setFont(&fonts::Font2);
@@ -610,14 +925,13 @@ void drawFilesTab() {
   }
   if (fileCount == 0) {
     d.setTextColor(kText, kPanel);
-    d.drawString("No audio files found", 16, 96);
+    d.drawString(images ? "No images found" : "No audio files found", 16, 96);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kPanel);
-    d.drawString("WAV/MP3/M4A in / or /audio.", 16, 124);
+    d.drawString(images ? "Saved BMPs go in /sstv." : "WAV/MP3/M4A in / or /audio.", 16, 124);
     markDirty();
     return;
   }
-  // List on the left; Up / Down / Decode on the right (fits 320x240).
   constexpr int kListX = 8;
   constexpr int kListW = 214;
   constexpr int kBtnX = 230;
@@ -634,39 +948,19 @@ void drawFilesTab() {
   }
   for (int i = 0; i < kRows; ++i) {
     const int idx = fileTop + i;
-    const int y = kListTop + i * kRowH;
     if (idx >= fileCount) {
       break;
     }
-    const bool sel = idx == fileSel;
-    d.fillRoundRect(kListX, y, kListW, kRowH - 4, 3, sel ? 0x0451 : 0x18C3);
-    d.setTextColor(kText, sel ? 0x0451 : 0x18C3);
-    // Keep the extension visible when the stem is too long for the row.
-    char shown[28];
-    const char* name = files[idx].name;
-    const size_t nameLen = std::strlen(name);
-    if (nameLen < sizeof(shown)) {
-      std::snprintf(shown, sizeof(shown), "%s", name);
-    } else {
-      const char* dot = std::strrchr(name, '.');
-      const size_t extLen = (dot && dot > name) ? std::strlen(dot) : 0;
-      if (extLen > 0 && extLen + 2 < sizeof(shown)) {
-        const size_t stemMax = sizeof(shown) - 1 - extLen - 1;
-        std::snprintf(shown, sizeof(shown), "%.*s~%s", static_cast<int>(stemMax), name, dot);
-      } else {
-        std::snprintf(shown, sizeof(shown), "%s", name);
-      }
-    }
-    d.drawString(shown, kListX + 6, y + 2);
+    drawFileNameRow(d, idx, kListTop + i * kRowH, kListX, kListW);
   }
   d.fillRoundRect(kBtnX, 80, kBtnW, 28, 3, 0x2945);
   d.fillRoundRect(kBtnX, 114, kBtnW, 28, 3, 0x2945);
-  d.fillRoundRect(kBtnX, 176, kBtnW, 36, 4, kGreen);
+  d.fillRoundRect(kBtnX, 176, kBtnW, 36, 4, images ? kRed : kGreen);
   d.setTextColor(kText, 0x2945);
   d.drawString("Up", kBtnX + 26, 84);
   d.drawString("Down", kBtnX + 16, 118);
-  d.setTextColor(kBlack, kGreen);
-  d.drawString("Decode", kBtnX + 10, 184);
+  d.setTextColor(images ? kText : kBlack, images ? kRed : kGreen);
+  d.drawString(images ? "Delete" : "Decode", kBtnX + (images ? 12 : 10), 184);
   if (fileError[0]) {
     d.setFont(&fonts::Font0);
     d.setTextColor(kRed, kPanel);
@@ -680,6 +974,8 @@ void drawSettings() {
   if (fresh) {
     if (tab == Tab::Files) {
       rescanFiles();
+    } else if (tab == Tab::Images) {
+      rescanImages();
     }
     drawSettingsChrome();
     settingsDrawn = true;
@@ -687,7 +983,7 @@ void drawSettings() {
   if (tab == Tab::Audio) {
     drawAudioTab(fresh);
   } else if (fresh) {
-    drawFilesTab();
+    drawListTab(tab == Tab::Images);
   }
 }
 
@@ -746,14 +1042,20 @@ void onTap(int x, int y) {
       return;
     }
     if (y >= 40 && y <= 72) {
-      const Tab next = x < 116 ? Tab::Audio : Tab::Files;
+      Tab next = Tab::Audio;
+      if (x >= 190) {
+        next = Tab::Images;
+      } else if (x >= 98) {
+        next = Tab::Files;
+      }
       if (next != tab) {
         tab = next;
+        fileError[0] = 0;
         settingsDrawn = false;
       }
       return;
     }
-    if (tab == Tab::Files && fileCount > 0) {
+    if ((tab == Tab::Files || tab == Tab::Images) && fileCount > 0) {
       if (x >= 228) {
         if (y >= 80 && y < 112) {
           if (fileSel > 0) {
@@ -767,10 +1069,21 @@ void onTap(int x, int y) {
           settingsDrawn = false;
         } else if (y >= 170) {
           fileError[0] = 0;
-          if (offline.start(files[fileSel].path)) {
-            enterDecode(true);
+          if (tab == Tab::Files) {
+            if (offline.start(files[fileSel].path)) {
+              enterDecode(true);
+            } else {
+              std::snprintf(fileError, sizeof(fileError), "%s", offline.error());
+              settingsDrawn = false;
+            }
           } else {
-            std::snprintf(fileError, sizeof(fileError), "%s", offline.error());
+            // Images: Delete
+            if (deleteStorageFile(files[fileSel].path)) {
+              rescanImages();
+              std::snprintf(fileError, sizeof(fileError), "Deleted");
+            } else {
+              std::snprintf(fileError, sizeof(fileError), "Delete failed");
+            }
             settingsDrawn = false;
           }
         }
@@ -779,11 +1092,18 @@ void onTap(int x, int y) {
         const int idx = fileTop + row;
         if (idx >= 0 && idx < fileCount) {
           fileSel = idx;
-          settingsDrawn = false;
+          if (tab == Tab::Images) {
+            enterImageView();
+          } else {
+            settingsDrawn = false;
+          }
         }
       }
     }
     return;
+  }
+  if (screen == Screen::View) {
+    return;  // gestures handled in pollImageViewerGesture()
   }
   if (screen == Screen::Decode) {
     if (holding) {
@@ -882,10 +1202,14 @@ void uiLoop() {
     handleEvent(ev);
   }
 
-  int x = 0;
-  int y = 0;
-  if (takeTap(x, y)) {
-    onTap(x, y);
+  if (screen == Screen::View) {
+    pollImageViewerGesture();
+  } else {
+    int x = 0;
+    int y = 0;
+    if (takeTap(x, y)) {
+      onTap(x, y);
+    }
   }
 
   if (offline.running()) {
@@ -929,16 +1253,17 @@ void uiLoop() {
     drawIdle(!idleDrawn);
   } else if (screen == Screen::Settings) {
     drawSettings();
-  } else {
+  } else if (screen == Screen::Decode) {
     drawDecodeChrome();
   }
+  // View: image already painted; no chrome refresh each frame.
 
   present();
 
   const AudioLevels levels = audioLevels();
   if (screen == Screen::Decode && !holding) {
     ledSet(true, false, false);
-  } else if (screen == Screen::Settings) {
+  } else if (screen == Screen::Settings || screen == Screen::View) {
     ledSet(false, false, true);
   } else if (levels.clip) {
     ledSet(true, false, false);

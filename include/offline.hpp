@@ -34,7 +34,7 @@ class OfflineJob {
   bool cancel_ = false;
   Codec codec_ = Codec::None;
   Stage stage_ = Stage::Scan;
-  char error_[48] = {0};
+  char error_[64] = {0};
   char name_[40] = {0};
   char path_[96] = {0};
   void* gen_ = nullptr;   // AudioGeneratorMP3 or AudioGeneratorAAC

@@ -2,12 +2,10 @@
 
 #include <Arduino.h>
 
-#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 namespace {
-
-constexpr uint32_t kMoovCap = 512u * 1024u;
 
 uint32_t be32(const uint8_t* p) {
   return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
@@ -36,8 +34,6 @@ bool readExact(File& f, void* dst, size_t n) {
   return true;
 }
 
-// Parse one MP4 box header at file position. On success, bodyStart is the
-// payload offset and bodyLen its length; total is header+payload.
 bool readBoxHeader(File& f, uint64_t fileSize, uint32_t* type, uint64_t* bodyStart, uint64_t* bodyLen,
                    uint64_t* total) {
   const uint64_t start = f.position();
@@ -70,33 +66,6 @@ bool readBoxHeader(File& f, uint64_t fileSize, uint32_t* type, uint64_t* bodySta
   return true;
 }
 
-bool parseBoxMem(const uint8_t* p, size_t len, uint32_t* type, const uint8_t** body, size_t* bodyLen,
-                 size_t* total) {
-  if (len < 8) {
-    return false;
-  }
-  uint64_t size = be32(p);
-  size_t headerLen = 8;
-  if (size == 1) {
-    if (len < 16) {
-      return false;
-    }
-    size = be64(p + 8);
-    headerLen = 16;
-  } else if (size == 0) {
-    size = len;
-  }
-  if (size < headerLen || size > len) {
-    return false;
-  }
-  *type = be32(p + 4);
-  *body = p + headerLen;
-  *bodyLen = static_cast<size_t>(size - headerLen);
-  *total = static_cast<size_t>(size);
-  return true;
-}
-
-// Decode a base128 length used in MPEG-4 descriptors.
 bool readDescLen(const uint8_t* p, size_t len, size_t* consumed, size_t* outLen) {
   size_t i = 0;
   size_t v = 0;
@@ -111,7 +80,6 @@ bool readDescLen(const uint8_t* p, size_t len, size_t* consumed, size_t* outLen)
   return false;
 }
 
-// Walk MPEG-4 descriptors (no FullBox header) for DecoderSpecificInfo (0x05).
 bool extractAscFromDescs(const uint8_t* p, size_t len, const uint8_t** asc, size_t* ascLen) {
   size_t off = 0;
   while (off + 1 < len) {
@@ -170,17 +138,18 @@ bool extractAscFromDescs(const uint8_t* p, size_t len, const uint8_t** asc, size
 }
 
 bool extractAsc(const uint8_t* esds, size_t len, const uint8_t** asc, size_t* ascLen) {
-  // esds is a FullBox: version + flags, then descriptors.
   if (len < 5) {
     return false;
   }
   return extractAscFromDescs(esds + 4, len - 4, asc, ascLen);
 }
 
-bool parseAsc(const uint8_t* asc, size_t len, uint8_t* adtsProfile, uint8_t* srIdx, uint8_t* chCfg) {
+bool parseAsc(const uint8_t* asc, size_t len, uint8_t* adtsProfile, uint8_t* srIdx, uint8_t* chCfg,
+              bool* hasSbr) {
   if (len < 2) {
     return false;
   }
+  *hasSbr = false;
   size_t bitPos = 0;
   auto getBits = [&](int n) -> uint32_t {
     uint32_t v = 0;
@@ -195,6 +164,8 @@ bool parseAsc(const uint8_t* asc, size_t len, uint8_t* adtsProfile, uint8_t* srI
     }
     return v;
   };
+  auto bitsLeft = [&]() -> size_t { return (len * 8 > bitPos) ? (len * 8 - bitPos) : 0; };
+
   uint8_t aot = static_cast<uint8_t>(getBits(5));
   if (aot == 31) {
     aot = static_cast<uint8_t>(32 + getBits(6));
@@ -202,131 +173,226 @@ bool parseAsc(const uint8_t* asc, size_t len, uint8_t* adtsProfile, uint8_t* srI
   uint8_t sfi = static_cast<uint8_t>(getBits(4));
   if (sfi == 0x0f) {
     (void)getBits(24);
-    sfi = 4;  // fallback 44100 — uncommon for phone M4A
+    sfi = 4;
   }
   uint8_t ch = static_cast<uint8_t>(getBits(4));
-  if (aot < 1 || aot > 4) {
-    aot = 2;  // Helix prefers AAC LC
+
+  if (aot == 5 || aot == 29) {
+    *hasSbr = true;
   }
-  *adtsProfile = static_cast<uint8_t>(aot - 1);
+
+  // GASpecificConfig for AAC LC/etc.
+  if (aot == 1 || aot == 2 || aot == 3 || aot == 4 || aot == 6 || aot == 7) {
+    (void)getBits(1);  // frameLengthFlag
+    if (getBits(1)) {  // dependsOnCoreCoder
+      (void)getBits(14);
+    }
+    const bool extensionFlag = getBits(1) != 0;
+    if (ch == 0) {
+      // program_config_element — skip roughly if present (rare for phone M4A)
+    }
+    (void)extensionFlag;
+  }
+
+  // Explicit SBR extension (syncExtensionType 0x2b7).
+  if (bitsLeft() >= 16) {
+    const size_t save = bitPos;
+    const uint32_t sync = getBits(11);
+    if (sync == 0x2b7) {
+      uint8_t extAot = static_cast<uint8_t>(getBits(5));
+      if (extAot == 31) {
+        extAot = static_cast<uint8_t>(32 + getBits(6));
+      }
+      if (extAot == 5) {
+        *hasSbr = true;
+        const uint8_t extSfi = static_cast<uint8_t>(getBits(4));
+        if (extSfi == 0x0f) {
+          (void)getBits(24);
+        }
+        // Base sfi is AAC core rate; extSfi is output-with-SBR. Keep core for ADTS.
+        (void)extSfi;
+      }
+    } else {
+      bitPos = save;
+    }
+  }
+
+  uint8_t profileAot = aot;
+  if (profileAot < 1 || profileAot > 4) {
+    profileAot = 2;  // ADTS profile field expects LC-ish
+  }
+  *adtsProfile = static_cast<uint8_t>(profileAot - 1);
   *srIdx = sfi;
   *chCfg = ch;
   return true;
 }
 
-void findEsds(const uint8_t* p, size_t len, const uint8_t** esds, size_t* esdsLen) {
-  uint32_t type = 0;
-  const uint8_t* body = nullptr;
-  size_t bodyLen = 0;
-  size_t total = 0;
-  while (parseBoxMem(p, len, &type, &body, &bodyLen, &total)) {
-    if (type == fourcc('e', 's', 'd', 's')) {
-      *esds = body;
-      *esdsLen = bodyLen;
-      return;
-    }
-    if (type == fourcc('w', 'a', 'v', 'e')) {
-      findEsds(body, bodyLen, esds, esdsLen);
-      if (*esds) {
-        return;
-      }
-    }
-    p += total;
-    len -= total;
-  }
-}
-
-struct TrakInfo {
+// Offsets of useful atoms inside the file (absolute).
+struct TrakOffs {
   bool audio = false;
   bool mp4a = false;
-  const uint8_t* esds = nullptr;
-  size_t esdsLen = 0;
-  const uint8_t* stsz = nullptr;
-  size_t stszLen = 0;
-  const uint8_t* stsc = nullptr;
-  size_t stscLen = 0;
-  const uint8_t* stco = nullptr;
-  size_t stcoLen = 0;
-  const uint8_t* co64 = nullptr;
-  size_t co64Len = 0;
+  uint64_t esdsBody = 0;
+  uint64_t esdsLen = 0;
+  uint64_t stszBody = 0;
+  uint64_t stszLen = 0;
+  uint64_t stscBody = 0;
+  uint64_t stscLen = 0;
+  uint64_t stcoBody = 0;
+  uint64_t stcoLen = 0;
+  uint64_t co64Body = 0;
+  uint64_t co64Len = 0;
 };
 
-void walkTrak(const uint8_t* p, size_t len, TrakInfo* t) {
-  uint32_t type = 0;
-  const uint8_t* body = nullptr;
-  size_t bodyLen = 0;
-  size_t total = 0;
-  while (parseBoxMem(p, len, &type, &body, &bodyLen, &total)) {
+// Recursively walk boxes in [rangeStart, rangeStart+rangeLen).
+bool walkRange(File& f, uint64_t fileSize, uint64_t rangeStart, uint64_t rangeLen, TrakOffs* t) {
+  uint64_t pos = rangeStart;
+  const uint64_t end = rangeStart + rangeLen;
+  while (pos + 8 <= end && pos + 8 <= fileSize) {
+    if (!f.seek(pos)) {
+      return false;
+    }
+    uint32_t type = 0;
+    uint64_t bodyStart = 0;
+    uint64_t bodyLen = 0;
+    uint64_t total = 0;
+    if (!readBoxHeader(f, fileSize, &type, &bodyStart, &bodyLen, &total)) {
+      return false;
+    }
+    if (bodyStart + bodyLen > end) {
+      return false;
+    }
+
     if (type == fourcc('h', 'd', 'l', 'r') && bodyLen >= 12) {
-      // Fullbox + pre_defined + handler_type
-      const uint32_t handler = be32(body + 8);
-      if (handler == fourcc('s', 'o', 'u', 'n')) {
+      uint8_t buf[12];
+      if (!f.seek(bodyStart) || !readExact(f, buf, 12)) {
+        return false;
+      }
+      if (be32(buf + 8) == fourcc('s', 'o', 'u', 'n')) {
         t->audio = true;
       }
     } else if (type == fourcc('s', 't', 's', 'd') && bodyLen >= 8) {
-      const uint32_t entryCount = be32(body + 4);
-      const uint8_t* e = body + 8;
-      size_t left = bodyLen - 8;
-      for (uint32_t i = 0; i < entryCount && left >= 8; ++i) {
-        uint32_t et = 0;
-        const uint8_t* eb = nullptr;
-        size_t ebl = 0;
-        size_t etot = 0;
-        if (!parseBoxMem(e, left, &et, &eb, &ebl, &etot)) {
-          break;
+      // Scan sample entries for mp4a + esds without loading the whole stsd.
+      if (!f.seek(bodyStart + 4)) {
+        return false;
+      }
+      uint8_t countBuf[4];
+      if (!readExact(f, countBuf, 4)) {
+        return false;
+      }
+      const uint32_t entryCount = be32(countBuf);
+      uint64_t epos = bodyStart + 8;
+      const uint64_t eend = bodyStart + bodyLen;
+      for (uint32_t i = 0; i < entryCount && epos + 8 <= eend; ++i) {
+        if (!f.seek(epos)) {
+          return false;
         }
-        if (et == fourcc('m', 'p', '4', 'a')) {
+        uint32_t et = 0;
+        uint64_t eb = 0;
+        uint64_t ebl = 0;
+        uint64_t etot = 0;
+        if (!readBoxHeader(f, fileSize, &et, &eb, &ebl, &etot)) {
+          return false;
+        }
+        if (et == fourcc('m', 'p', '4', 'a') && ebl > 28) {
           t->mp4a = true;
-          // SampleEntry has 6+2 reserved/data_ref, then 20 bytes audio fields, then children.
-          if (ebl > 28) {
-            findEsds(eb + 28, ebl - 28, &t->esds, &t->esdsLen);
+          // Children after AudioSampleEntry fixed fields.
+          uint64_t cpos = eb + 28;
+          const uint64_t cend = eb + ebl;
+          while (cpos + 8 <= cend) {
+            if (!f.seek(cpos)) {
+              return false;
+            }
+            uint32_t ct = 0;
+            uint64_t cb = 0;
+            uint64_t cbl = 0;
+            uint64_t ctot = 0;
+            if (!readBoxHeader(f, fileSize, &ct, &cb, &cbl, &ctot)) {
+              break;
+            }
+            if (ct == fourcc('e', 's', 'd', 's')) {
+              t->esdsBody = cb;
+              t->esdsLen = cbl;
+              break;
+            }
+            if (ct == fourcc('w', 'a', 'v', 'e')) {
+              // Nested QuickTime wave → look for esds inside.
+              uint64_t wpos = cb;
+              const uint64_t wend = cb + cbl;
+              while (wpos + 8 <= wend) {
+                if (!f.seek(wpos)) {
+                  break;
+                }
+                uint32_t wt = 0;
+                uint64_t wb = 0;
+                uint64_t wbl = 0;
+                uint64_t wtot = 0;
+                if (!readBoxHeader(f, fileSize, &wt, &wb, &wbl, &wtot)) {
+                  break;
+                }
+                if (wt == fourcc('e', 's', 'd', 's')) {
+                  t->esdsBody = wb;
+                  t->esdsLen = wbl;
+                  break;
+                }
+                wpos += wtot;
+              }
+              if (t->esdsBody) {
+                break;
+              }
+            }
+            cpos += ctot;
           }
         }
-        e += etot;
-        left -= etot;
+        epos += etot;
       }
     } else if (type == fourcc('s', 't', 's', 'z')) {
-      t->stsz = body;
+      t->stszBody = bodyStart;
       t->stszLen = bodyLen;
     } else if (type == fourcc('s', 't', 's', 'c')) {
-      t->stsc = body;
+      t->stscBody = bodyStart;
       t->stscLen = bodyLen;
     } else if (type == fourcc('s', 't', 'c', 'o')) {
-      t->stco = body;
+      t->stcoBody = bodyStart;
       t->stcoLen = bodyLen;
     } else if (type == fourcc('c', 'o', '6', '4')) {
-      t->co64 = body;
+      t->co64Body = bodyStart;
       t->co64Len = bodyLen;
     } else if (type == fourcc('m', 'd', 'i', 'a') || type == fourcc('m', 'i', 'n', 'f') ||
                type == fourcc('s', 't', 'b', 'l') || type == fourcc('d', 'i', 'n', 'f')) {
-      walkTrak(body, bodyLen, t);
+      if (!walkRange(f, fileSize, bodyStart, bodyLen, t)) {
+        return false;
+      }
     }
-    p += total;
-    len -= total;
+    pos += total;
   }
+  return true;
 }
 
-bool findAudioTrak(const uint8_t* moov, size_t moovLen, TrakInfo* out) {
-  uint32_t type = 0;
-  const uint8_t* body = nullptr;
-  size_t bodyLen = 0;
-  size_t total = 0;
-  const uint8_t* p = moov;
-  size_t len = moovLen;
-  while (parseBoxMem(p, len, &type, &body, &bodyLen, &total)) {
+bool findAudioTrak(File& f, uint64_t fileSize, uint64_t moovBody, uint64_t moovLen, TrakOffs* out) {
+  uint64_t pos = moovBody;
+  const uint64_t end = moovBody + moovLen;
+  while (pos + 8 <= end) {
+    if (!f.seek(pos)) {
+      return false;
+    }
+    uint32_t type = 0;
+    uint64_t bodyStart = 0;
+    uint64_t bodyLen = 0;
+    uint64_t total = 0;
+    if (!readBoxHeader(f, fileSize, &type, &bodyStart, &bodyLen, &total)) {
+      return false;
+    }
     if (type == fourcc('t', 'r', 'a', 'k')) {
-      TrakInfo t;
-      walkTrak(body, bodyLen, &t);
-      if (t.audio && t.mp4a && t.esds && t.stsz && t.stsc && (t.stco || t.co64)) {
+      TrakOffs t;
+      if (!walkRange(f, fileSize, bodyStart, bodyLen, &t)) {
+        return false;
+      }
+      if (t.audio && t.mp4a && t.esdsBody && t.stszBody && t.stscBody && (t.stcoBody || t.co64Body)) {
         *out = t;
         return true;
       }
-    } else if (type == fourcc('m', 'v', 'h', 'd') || type == fourcc('u', 'd', 't', 'a') ||
-               type == fourcc('i', 'o', 'd', 's')) {
-      // skip
     }
-    p += total;
-    len -= total;
+    pos += total;
   }
   return false;
 }
@@ -343,16 +409,22 @@ AudioFileSourceM4A::~AudioFileSourceM4A() {
   close();
 }
 
+bool AudioFileSourceM4A::fail(const char* why) {
+  std::snprintf(err_, sizeof(err_), "%s", why ? why : "M4A error");
+  Serial.printf("M4A fail: %s\n", err_);
+  return false;
+}
+
 bool AudioFileSourceM4A::close() {
   if (file_) {
     file_.close();
   }
-  if (moov_) {
-    std::free(moov_);
-    moov_ = nullptr;
-  }
-  moovLen_ = 0;
   sampleCount_ = 0;
+  stscCount_ = 0;
+  chunkCount_ = 0;
+  stszTableOff_ = 0;
+  stcoTableOff_ = 0;
+  sbrPresent_ = false;
   frameLen_ = 0;
   framePos_ = 0;
   emitted_ = 0;
@@ -361,19 +433,18 @@ bool AudioFileSourceM4A::close() {
 }
 
 bool AudioFileSourceM4A::isOpen() {
-  return file_ && moov_ && sampleCount_ > 0;
+  return static_cast<bool>(file_) && sampleCount_ > 0;
 }
 
 uint32_t AudioFileSourceM4A::getSize() {
-  return totalAdts_;
+  return sampleCount_ > 0 ? sampleCount_ : 1;
 }
 
 uint32_t AudioFileSourceM4A::getPos() {
-  return emitted_;
+  return curSample_;
 }
 
 bool AudioFileSourceM4A::seek(int32_t pos, int dir) {
-  // Only restart is supported (tone-scan reopens via open(), but Buffer may SEEK_SET 0).
   int32_t abs = pos;
   if (dir == SEEK_CUR) {
     abs = static_cast<int32_t>(emitted_) + pos;
@@ -388,15 +459,37 @@ bool AudioFileSourceM4A::seek(int32_t pos, int dir) {
   return true;
 }
 
+bool AudioFileSourceM4A::readBe32At(uint64_t off, uint32_t* out) {
+  uint8_t b[4];
+  if (!file_.seek(off) || !readExact(file_, b, 4)) {
+    return false;
+  }
+  *out = be32(b);
+  return true;
+}
+
+bool AudioFileSourceM4A::readBe64At(uint64_t off, uint64_t* out) {
+  uint8_t b[8];
+  if (!file_.seek(off) || !readExact(file_, b, 8)) {
+    return false;
+  }
+  *out = be64(b);
+  return true;
+}
+
 bool AudioFileSourceM4A::open(const char* filename) {
   close();
+  err_[0] = 0;
   if (!filename) {
-    return false;
+    return fail("null path");
   }
+  Serial.printf("M4A open: %s\n", filename);
   file_ = SD.open(filename, FILE_READ);
   if (!file_) {
-    return false;
+    return fail("SD open failed");
   }
+  Serial.printf("M4A size=%lu freeHeap=%u\n", static_cast<unsigned long>(file_.size()),
+                static_cast<unsigned>(ESP.getFreeHeap()));
   if (!parse()) {
     close();
     return false;
@@ -407,121 +500,151 @@ bool AudioFileSourceM4A::open(const char* filename) {
 
 bool AudioFileSourceM4A::parse() {
   const uint64_t fileSize = file_.size();
-  uint64_t moovOff = 0;
+  if (fileSize < 16) {
+    return fail("file too small");
+  }
+
   uint64_t moovBody = 0;
   uint64_t moovBodyLen = 0;
   bool foundMoov = false;
+  bool foundFtyp = false;
+  bool foundMdat = false;
 
   uint64_t pos = 0;
   while (pos + 8 <= fileSize) {
     if (!file_.seek(pos)) {
-      return false;
+      return fail("seek boxes failed");
     }
     uint32_t type = 0;
     uint64_t bodyStart = 0;
     uint64_t bodyLen = 0;
     uint64_t total = 0;
     if (!readBoxHeader(file_, fileSize, &type, &bodyStart, &bodyLen, &total)) {
-      return false;
+      return fail("bad MP4 box");
     }
-    if (type == fourcc('m', 'o', 'o', 'v')) {
-      moovOff = pos;
+    if (type == fourcc('f', 't', 'y', 'p')) {
+      foundFtyp = true;
+    } else if (type == fourcc('m', 'd', 'a', 't')) {
+      foundMdat = true;
+    } else if (type == fourcc('m', 'o', 'o', 'v')) {
       moovBody = bodyStart;
       moovBodyLen = bodyLen;
       foundMoov = true;
+      // Keep scanning? moov is enough; break to save time.
       break;
     }
     pos += total;
   }
-  if (!foundMoov || moovBodyLen == 0 || moovBodyLen > kMoovCap) {
-    Serial.printf("M4A: moov missing or too large (%llu)\n", static_cast<unsigned long long>(moovBodyLen));
-    return false;
+  Serial.printf("M4A boxes: ftyp=%d moov=%d mdat=%d moovLen=%lu\n", foundFtyp ? 1 : 0, foundMoov ? 1 : 0,
+                foundMdat ? 1 : 0, static_cast<unsigned long>(moovBodyLen));
+  if (!foundMoov) {
+    return fail(foundFtyp ? "no moov (frag?)" : "not MP4/M4A");
+  }
+  if (moovBodyLen == 0) {
+    return fail("empty moov");
   }
 
-  moov_ = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(moovBodyLen)));
-  if (!moov_) {
-    return false;
-  }
-  moovLen_ = static_cast<uint32_t>(moovBodyLen);
-  if (!file_.seek(moovBody) || !readExact(file_, moov_, moovLen_)) {
-    return false;
-  }
-  (void)moovOff;
-
-  TrakInfo trak;
-  if (!findAudioTrak(moov_, moovLen_, &trak)) {
-    Serial.println("M4A: no AAC audio track");
-    return false;
+  TrakOffs trak;
+  if (!findAudioTrak(file_, fileSize, moovBody, moovBodyLen, &trak)) {
+    return fail("no AAC mp4a track");
   }
 
+  // ASC from esds — small, stack-allocated.
+  if (trak.esdsLen < 5 || trak.esdsLen > 256) {
+    return fail("esds size odd");
+  }
+  uint8_t esds[256];
+  if (!file_.seek(trak.esdsBody) || !readExact(file_, esds, static_cast<size_t>(trak.esdsLen))) {
+    return fail("esds read failed");
+  }
   const uint8_t* asc = nullptr;
   size_t ascLen = 0;
-  if (!extractAsc(trak.esds, trak.esdsLen, &asc, &ascLen) ||
-      !parseAsc(asc, ascLen, &adtsProfile_, &srIdx_, &chCfg_)) {
-    Serial.println("M4A: bad AudioSpecificConfig");
-    return false;
+  sbrPresent_ = false;
+  if (!extractAsc(esds, static_cast<size_t>(trak.esdsLen), &asc, &ascLen) ||
+      !parseAsc(asc, ascLen, &adtsProfile_, &srIdx_, &chCfg_, &sbrPresent_)) {
+    return fail("bad AAC config");
   }
 
-  // stsz: version/flags(4) sample_size(4) sample_count(4) [entries...]
   if (trak.stszLen < 12) {
-    return false;
+    return fail("bad stsz");
   }
-  constSampleSize_ = be32(trak.stsz + 4);
-  sampleCount_ = be32(trak.stsz + 8);
+  uint32_t sampleSize = 0;
+  uint32_t sampleCount = 0;
+  if (!readBe32At(trak.stszBody + 4, &sampleSize) || !readBe32At(trak.stszBody + 8, &sampleCount)) {
+    return fail("stsz read failed");
+  }
+  constSampleSize_ = sampleSize;
+  sampleCount_ = sampleCount;
   if (sampleCount_ == 0) {
-    return false;
+    return fail("zero samples");
   }
   if (constSampleSize_ == 0) {
-    if (trak.stszLen < 12u + sampleCount_ * 4u) {
-      return false;
+    if (trak.stszLen < 12ull + static_cast<uint64_t>(sampleCount_) * 4ull) {
+      return fail("stsz truncated");
     }
-    stszEntries_ = trak.stsz + 12;
+    stszTableOff_ = trak.stszBody + 12;
   } else {
-    stszEntries_ = nullptr;
+    stszTableOff_ = 0;
   }
 
   if (trak.stscLen < 8) {
-    return false;
+    return fail("bad stsc");
   }
-  stscCount_ = be32(trak.stsc + 4);
-  if (stscCount_ == 0 || trak.stscLen < 8u + stscCount_ * 12u) {
-    return false;
+  uint32_t stscCount = 0;
+  if (!readBe32At(trak.stscBody + 4, &stscCount)) {
+    return fail("stsc read failed");
   }
-  stsc_ = trak.stsc + 8;
+  if (stscCount == 0 || trak.stscLen < 8ull + static_cast<uint64_t>(stscCount) * 12ull) {
+    return fail("stsc truncated");
+  }
+  if (stscCount > static_cast<uint32_t>(kMaxStsc)) {
+    return fail("stsc too many");
+  }
+  stscCount_ = stscCount;
+  for (uint32_t i = 0; i < stscCount_; ++i) {
+    const uint64_t eoff = trak.stscBody + 8 + static_cast<uint64_t>(i) * 12ull;
+    uint32_t first = 0;
+    uint32_t spc = 0;
+    if (!readBe32At(eoff, &first) || !readBe32At(eoff + 4, &spc)) {
+      return fail("stsc entry fail");
+    }
+    stsc_[i].firstChunk = first;
+    stsc_[i].samplesPerChunk = spc == 0 ? 1 : spc;
+  }
 
-  if (trak.co64 && trak.co64Len >= 8) {
+  if (trak.co64Body && trak.co64Len >= 8) {
     co64_ = true;
-    chunkCount_ = be32(trak.co64 + 4);
-    if (trak.co64Len < 8u + chunkCount_ * 8u) {
-      return false;
+    uint32_t n = 0;
+    if (!readBe32At(trak.co64Body + 4, &n)) {
+      return fail("co64 read failed");
     }
-    stco_ = trak.co64 + 8;
-  } else if (trak.stco && trak.stcoLen >= 8) {
+    if (n == 0 || trak.co64Len < 8ull + static_cast<uint64_t>(n) * 8ull) {
+      return fail("co64 truncated");
+    }
+    chunkCount_ = n;
+    stcoTableOff_ = trak.co64Body + 8;
+  } else if (trak.stcoBody && trak.stcoLen >= 8) {
     co64_ = false;
-    chunkCount_ = be32(trak.stco + 4);
-    if (trak.stcoLen < 8u + chunkCount_ * 4u) {
-      return false;
+    uint32_t n = 0;
+    if (!readBe32At(trak.stcoBody + 4, &n)) {
+      return fail("stco read failed");
     }
-    stco_ = trak.stco + 8;
+    if (n == 0 || trak.stcoLen < 8ull + static_cast<uint64_t>(n) * 4ull) {
+      return fail("stco truncated");
+    }
+    chunkCount_ = n;
+    stcoTableOff_ = trak.stcoBody + 8;
   } else {
-    return false;
-  }
-  if (chunkCount_ == 0) {
-    return false;
+    return fail("no stco/co64");
   }
 
-  // Approximate ADTS stream size for progress.
-  uint64_t raw = 0;
-  if (constSampleSize_) {
-    raw = static_cast<uint64_t>(constSampleSize_) * sampleCount_;
-  } else {
-    for (uint32_t i = 0; i < sampleCount_; ++i) {
-      raw += be32(stszEntries_ + i * 4);
-    }
-  }
-  totalAdts_ = static_cast<uint32_t>(raw + static_cast<uint64_t>(sampleCount_) * 7ull);
-  Serial.printf("M4A: %lu AAC frames, srIdx=%u ch=%u\n", static_cast<unsigned long>(sampleCount_),
-                static_cast<unsigned>(srIdx_), static_cast<unsigned>(chCfg_));
+  // Progress uses frame index (getPos/getSize), not byte estimates.
+  totalAdts_ = sampleCount_;
+
+  Serial.printf("M4A ok: %lu frames srIdx=%u ch=%u sbr=%d chunks=%lu heap=%u\n",
+                static_cast<unsigned long>(sampleCount_), static_cast<unsigned>(srIdx_),
+                static_cast<unsigned>(chCfg_), sbrPresent_ ? 1 : 0, static_cast<unsigned long>(chunkCount_),
+                static_cast<unsigned>(ESP.getFreeHeap()));
   return true;
 }
 
@@ -534,32 +657,43 @@ void AudioFileSourceM4A::resetPlayhead() {
   framePos_ = 0;
 }
 
-uint32_t AudioFileSourceM4A::sampleSizeAt(uint32_t index) const {
+uint32_t AudioFileSourceM4A::sampleSizeAt(uint32_t index) {
   if (constSampleSize_) {
     return constSampleSize_;
   }
-  return be32(stszEntries_ + index * 4);
+  uint32_t sz = 0;
+  if (!readBe32At(stszTableOff_ + static_cast<uint64_t>(index) * 4ull, &sz)) {
+    return 0;
+  }
+  return sz;
 }
 
-uint32_t AudioFileSourceM4A::chunkOffset(uint32_t chunk1Based) const {
+uint32_t AudioFileSourceM4A::chunkOffset(uint32_t chunk1Based) {
   if (chunk1Based == 0 || chunk1Based > chunkCount_) {
     return 0;
   }
   const uint32_t i = chunk1Based - 1;
   if (co64_) {
-    return static_cast<uint32_t>(be64(stco_ + i * 8));
+    uint64_t off = 0;
+    if (!readBe64At(stcoTableOff_ + static_cast<uint64_t>(i) * 8ull, &off)) {
+      return 0;
+    }
+    return static_cast<uint32_t>(off);
   }
-  return be32(stco_ + i * 4);
+  uint32_t off = 0;
+  if (!readBe32At(stcoTableOff_ + static_cast<uint64_t>(i) * 4ull, &off)) {
+    return 0;
+  }
+  return off;
 }
 
 uint32_t AudioFileSourceM4A::samplesPerChunkFor(uint32_t chunk1Based) const {
   uint32_t spc = 1;
   for (uint32_t i = 0; i < stscCount_; ++i) {
-    const uint32_t first = be32(stsc_ + i * 12);
-    if (first > chunk1Based) {
+    if (stsc_[i].firstChunk > chunk1Based) {
       break;
     }
-    spc = be32(stsc_ + i * 12 + 4);
+    spc = stsc_[i].samplesPerChunk;
   }
   return spc == 0 ? 1 : spc;
 }
@@ -579,10 +713,9 @@ bool AudioFileSourceM4A::loadNextFrame() {
   if (!file_.seek(nextFileOff_)) {
     return false;
   }
-  // ADTS header (7 bytes, no CRC).
   const uint32_t frameLen = 7 + rawSize;
   frame_[0] = 0xff;
-  frame_[1] = 0xf1;  // MPEG-4, layer 0, protection absent
+  frame_[1] = 0xf1;
   frame_[2] = static_cast<uint8_t>((adtsProfile_ << 6) | (srIdx_ << 2) | ((chCfg_ >> 2) & 0x1));
   frame_[3] = static_cast<uint8_t>(((chCfg_ & 0x3) << 6) | ((frameLen >> 11) & 0x3));
   frame_[4] = static_cast<uint8_t>((frameLen >> 3) & 0xff);
@@ -594,7 +727,6 @@ bool AudioFileSourceM4A::loadNextFrame() {
   frameLen_ = frameLen;
   framePos_ = 0;
 
-  // Advance sample / chunk cursor.
   const uint32_t spc = samplesPerChunkFor(curChunk_);
   sampleInChunk_ += 1;
   curSample_ += 1;
