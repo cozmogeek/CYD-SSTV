@@ -1,0 +1,60 @@
+#pragma once
+
+// ESP32-2432S028 (Cheap Yellow Display) pinout.
+// Display and touch are on separate SPI buses from the SD card.
+// GPIO 35 is input-only and is not used by the board, so it is the audio ADC.
+
+static constexpr int kPinTftSclk = 14;
+static constexpr int kPinTftMosi = 13;
+static constexpr int kPinTftMiso = 12;
+static constexpr int kPinTftCs = 15;
+static constexpr int kPinTftDc = 2;
+static constexpr int kPinTftBl = 21;
+
+static constexpr int kPinTpSclk = 25;
+static constexpr int kPinTpMosi = 32;
+static constexpr int kPinTpMiso = 39;
+static constexpr int kPinTpCs = 33;
+static constexpr int kPinTpIrq = 36;
+
+static constexpr int kPinSdSck = 18;
+static constexpr int kPinSdMiso = 19;
+static constexpr int kPinSdMosi = 23;
+static constexpr int kPinSdCs = 5;
+
+static constexpr int kPinAudio = 35;  // ADC1 channel 7
+
+// Optional GPS (NEO-6M / 7M / 8M or any 9600 baud NMEA).
+// GPS TX -> GPIO 22, GPS RX -> GPIO 27, GND shared. Leave both open if unused.
+static constexpr int kPinGpsRx = 22;
+static constexpr int kPinGpsTx = 27;
+static constexpr int kGpsBaud = 9600;
+
+// RGB LED is active low.
+static constexpr int kPinLedR = 4;
+static constexpr int kPinLedG = 16;
+static constexpr int kPinLedB = 17;
+
+// ST7789 (default env:cyd): landscape rot 1 = 320x240, full glass width.
+// ILI9341 (env:cyd_ili9341): rot 6 = 240x320 upright with USB on the right.
+#if defined(CYD_PANEL_ILI9341)
+static constexpr int kDisplayRotation = 6;
+static constexpr int kScreenW = 240;
+static constexpr int kScreenH = 320;
+#else
+static constexpr int kDisplayRotation = 1;
+static constexpr int kScreenW = 320;
+static constexpr int kScreenH = 240;
+#endif
+
+// I2S ADC / decoder PCM rate. PicoSSTV mode tables use this same Fs.
+// If a known 30 ms VIS bit measures about 15 ms or 60 ms on the serial log,
+// set kAudioDecimate to 2 (the built-in ADC path is a stereo frame on some cores).
+static constexpr int kAudioSampleRate = 22050;
+static constexpr int kAudioDecimate = 1;
+
+static constexpr int kScopeColumns = 220;
+
+inline float sstvSampleRateHz() {
+  return static_cast<float>(kAudioSampleRate) / static_cast<float>(kAudioDecimate);
+}
