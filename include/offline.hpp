@@ -2,8 +2,8 @@
 
 #include <stdint.h>
 
-// Decodes a WAV or MP3 from the SD card through the same SSTV decoder
-// the live input uses. loop() is called from the UI task and returns
+// Decodes WAV / MP3 / M4A / AAC from the SD card through the same SSTV
+// decoder the live input uses. loop() is called from the UI task and returns
 // false when the file has been fully read or stop() was requested.
 //
 // First does a fast tone scan for SSTV-like 1900 Hz leader energy, seeks
@@ -23,24 +23,25 @@ class OfflineJob {
  private:
   // Named Stage (not Phase) — Arduino headers already use Phase.
   enum class Stage : uint8_t { Scan, Skip, Decode };
+  enum class Codec : uint8_t { None, Mp3, Aac };
 
   bool feedSlice();
-  bool beginMp3(const char* path);
-  void stopMp3();
+  bool beginCompressed(const char* path);
+  void stopCompressed();
   void cleanup(bool reopenLive);
 
   bool running_ = false;
   bool cancel_ = false;
-  bool isMp3_ = false;
+  Codec codec_ = Codec::None;
   Stage stage_ = Stage::Scan;
   char error_[48] = {0};
   char name_[40] = {0};
   char path_[96] = {0};
-  void* mp3_ = nullptr;
-  void* mp3src_ = nullptr;
-  void* mp3id3_ = nullptr;
-  void* mp3buf_ = nullptr;
-  void* mp3out_ = nullptr;
-  void* mp3pre_ = nullptr;
-  uint32_t mp3SkipLeft_ = 0;
+  void* gen_ = nullptr;   // AudioGeneratorMP3 or AudioGeneratorAAC
+  void* src_ = nullptr;    // file source (SD or M4A)
+  void* id3_ = nullptr;    // MP3 ID3 wrapper only
+  void* buf_ = nullptr;    // AudioFileSourceBuffer (MP3 / raw AAC)
+  void* out_ = nullptr;    // SstvPcmOut
+  void* pre_ = nullptr;    // Helix prealloc
+  uint32_t skipLeft_ = 0;
 };

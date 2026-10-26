@@ -706,27 +706,32 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
     m_noise = m_noise*0.999f + static_cast<float>(magnitude)*0.001f;
   }
 
-  // Original PicoSSTV edge detector (works with noisy FM). Brief dropouts in a
-  // duration-based detector were clearing the run and producing zero syncs.
+  // Edge into 1200 Hz + ~2.5 ms dwell + debounce. min_gap must sit above
+  // B&W12 (100 ms): cupola noise makes ~102 ms false syncs that otherwise
+  // match B&W12 and keep resetting last_hsync before a clean R36 150 ms gap.
   bool sync_found = false;
   uint32_t line_length = 0u;
+  const uint32_t sync_dwell = static_cast<uint32_t>(m_Fs * 0.0025f);  // ~2.5 ms
+  const uint32_t min_gap = static_cast<uint32_t>(m_Fs * 0.120f);      // ~120 ms
   if (sync_state == detect) {
     if (frequency < 1400 && frequency >= 1000 && last_frequency >= 1400) {
-      if (magnitude > 1.05f * m_noise) {
+      if (magnitude > 1.0f * m_noise) {
         sync_state = confirm;
         sync_counter = 0;
       }
     }
   } else if (sync_state == confirm) {
-    if (frequency < 1400 && frequency >= 1000 && magnitude > m_noise * 0.9f) {
+    if (frequency < 1400 && frequency >= 1000 && magnitude > m_noise * 0.85f) {
       sync_counter++;
     } else if (sync_counter > 0) {
       sync_counter--;
     }
-    if (sync_counter >= 16) {
-      sync_found = true;
+    if (sync_counter >= sync_dwell) {
       line_length = sample_number - last_hsync_sample;
-      last_hsync_sample = sample_number;
+      if (last_hsync_sample == 0 || line_length >= min_gap) {
+        sync_found = true;
+        last_hsync_sample = sample_number;
+      }
       sync_state = detect;
       sync_counter = 0;
     }
@@ -749,11 +754,12 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
 
       // Missed R36 sync → ~300 ms gap. Prefer R36 when the interval is ~2× R36
       // (typical dove/ISS) rather than committing to Robot72.
-      if (line_length > (r36 * 94) / 100 && line_length < (r36 * 106) / 100) {
+      // Wider ±10% window: faded ISS audio (cupola) rarely hits exact 150 ms.
+      if (line_length > (r36 * 90) / 100 && line_length < (r36 * 110) / 100) {
         best = robot36;
         least_error = abs((int32_t)line_length - (int32_t)r36);
         matched = true;
-      } else if (line_length > (r36 * 2 * 94) / 100 && line_length < (r36 * 2 * 106) / 100) {
+      } else if (line_length > (r36 * 2 * 90) / 100 && line_length < (r36 * 2 * 110) / 100) {
         best = robot36;
         least_error = abs((int32_t)(line_length / 2) - (int32_t)r36);
         matched = true;
@@ -768,6 +774,10 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
         if (mode == robot36 || mode == robot72) {
           continue;  // already handled
         }
+        // Skip modes that false-lock on faded ISS noise (B&W ~100 ms, R24 ~200 ms).
+        if (mode == bw8 || mode == bw12 || mode == robot24) {
+          continue;
+        }
         const uint32_t nominal = modes[mode].samples_per_line / m_scale;
         const uint32_t lo = (nominal * 97) / 100;
         const uint32_t hi = (nominal * 103) / 100;
@@ -778,6 +788,14 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
             least_error = error;
             matched = true;
           }
+        }
+      }
+      if (!matched) {
+        // Help diagnose cupola-style fades: show gaps that didn't hit a mode.
+        static uint32_t last_log = 0;
+        if (sample_number - last_log > m_Fs / 2) {
+          Serial.printf("SSTV sync gap %.1fms (no mode)\n", line_ms);
+          last_log = sample_number;
         }
       }
       if (matched) {

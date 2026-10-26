@@ -21,7 +21,8 @@ bool endsWithAudio(const char* name) {
   if (!dot) {
     return false;
   }
-  return strcasecmp(dot, ".wav") == 0 || strcasecmp(dot, ".mp3") == 0;
+  return strcasecmp(dot, ".wav") == 0 || strcasecmp(dot, ".mp3") == 0 ||
+         strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0;
 }
 
 const char* basenameOf(const char* path) {

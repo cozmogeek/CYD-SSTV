@@ -5,10 +5,14 @@
 #include "sstv_decoder.hpp"
 #include "sstv_demod.hpp"
 
+#include "m4a_source.hpp"
+
 #include <Arduino.h>
 #include <AudioFileSourceBuffer.h>
 #include <AudioFileSourceID3.h>
 #include <AudioFileSourceSD.h>
+#include <AudioGenerator.h>
+#include <AudioGeneratorAAC.h>
 #include <AudioGeneratorMP3.h>
 #include <AudioOutput.h>
 #include <SD.h>
@@ -20,11 +24,15 @@
 namespace {
 
 // Tone scan looks for sustained ~1900 Hz leader, then we rewind so the real
-// decoder sees the header from the start. Real VIS leaders are ~300 ms each;
-// a short 90 ms blip at file start was causing mid-image locks (~90 rows left).
+// decoder sees the header from the start. Real VIS leaders are ~300 ms each.
+// ZC demod false-triggers on cupola's ~900 Hz noise (octave ? ~1800 Hz), so
+// the scout uses a short Goertzel ratio instead.
 constexpr float kLeaderNeedMs = 250.f;
 constexpr float kLeaderGapMs = 50.f;
 constexpr float kSeekBackSec = 1.5f;
+constexpr float kGoertzelLeaderRatio = 0.45f;
+constexpr int kGoertzelWinMs = 20;
+constexpr int kGoertzelHopMs = 10;
 constexpr int kScanBudget = 96000;
 constexpr int kHuntBudget = 48000;
 constexpr int kDecodeBudget = 16000;
@@ -133,59 +141,86 @@ struct LevelFix {
   }
 };
 
-// Detects SSTV-like leader tone without committing to a VIS decode.
+// Detects SSTV-like 1900 Hz leader via short-window Goertzel (not ZC -- ZC
+// octave-locks cupola's ~900 Hz noise into the leader band).
 class ToneScout {
  public:
   void reset(float sampleRate) {
-    demod_.reset(sampleRate);
-    dtMs_ = 1000.f / (sampleRate > 1.f ? sampleRate : 22050.f);
+    fs_ = sampleRate > 1000.f ? sampleRate : 22050.f;
+    winN_ = static_cast<int>(fs_ * (kGoertzelWinMs / 1000.f) + 0.5f);
+    hopN_ = static_cast<int>(fs_ * (kGoertzelHopMs / 1000.f) + 0.5f);
+    if (winN_ < 32) {
+      winN_ = 32;
+    }
+    if (winN_ > kWinMax) {
+      winN_ = kWinMax;
+    }
+    if (hopN_ < 1) {
+      hopN_ = 1;
+    }
+    hopMs_ = 1000.f * static_cast<float>(hopN_) / fs_;
+    head_ = 0;
+    fill_ = 0;
+    sinceHop_ = 0;
     leaderMs_ = 0.f;
     gapMs_ = 0.f;
     found_ = false;
     haveOnset_ = false;
     onsetIndex_ = 0;
     index_ = 0;
-    nTone_ = 0;
-    nLeader_ = 0;
-    nSync_ = 0;
-    freqSum_ = 0.f;
+    nHop_ = 0;
+    nLeaderHop_ = 0;
     peakLeaderMs_ = 0.f;
+    sumRatio_ = 0.f;
+    const float scale = winN_ > 1 ? (2.f * 3.14159265f / static_cast<float>(winN_ - 1)) : 0.f;
+    for (int i = 0; i < winN_; ++i) {
+      hann_[i] = 0.5f * (1.f - std::cos(scale * static_cast<float>(i)));
+    }
+    coeff1900_ = 2.f * std::cos(2.f * 3.14159265f * 1900.f / fs_);
+    coeff1200_ = 2.f * std::cos(2.f * 3.14159265f * 1200.f / fs_);
+    coeff900_ = 2.f * std::cos(2.f * 3.14159265f * 900.f / fs_);
   }
 
-  // Feed one sample at the decoder rate. Returns true once leader is found.
   bool feed(float sample) {
     if (found_) {
       return true;
     }
-    const float freq = demod_.process(sample);
     const uint32_t idx = index_++;
-    if (freq > 500.f) {
-      nTone_ += 1;
-      freqSum_ += freq;
-      if (freq >= 1680.f && freq <= 2120.f) {
-        nLeader_ += 1;
-      } else if (freq >= 1080.f && freq <= 1320.f) {
-        nSync_ += 1;
-      }
+    win_[head_] = sample;
+    head_ = (head_ + 1) % winN_;
+    if (fill_ < winN_) {
+      fill_ += 1;
     }
-    // ~1900 Hz leader (wide for MP3). Also treat strong 1200 Hz sync after
-    // a bit of leader as confirmation we're in an SSTV header.
-    const bool leader = freq >= 1680.f && freq <= 2120.f;
-    const bool sync = freq >= 1080.f && freq <= 1320.f;
-    if (leader || (sync && leaderMs_ >= 40.f)) {
+    sinceHop_ += 1;
+    if (fill_ < winN_ || sinceHop_ < hopN_) {
+      return false;
+    }
+    sinceHop_ = 0;
+
+    const float e1900 = goertzel(coeff1900_);
+    const float e1200 = goertzel(coeff1200_);
+    const float e900 = goertzel(coeff900_);
+    const float denom = e1900 + e1200 + e900 + 1.0e-12f;
+    const float ratio = e1900 / denom;
+    nHop_ += 1;
+    sumRatio_ += ratio;
+    const bool leader = ratio >= kGoertzelLeaderRatio;
+    if (leader) {
+      nLeaderHop_ += 1;
       if (!haveOnset_) {
         haveOnset_ = true;
-        onsetIndex_ = idx;
+        const uint32_t back = static_cast<uint32_t>(winN_);
+        onsetIndex_ = idx >= back ? idx - back : 0;
       }
-      leaderMs_ += dtMs_;
+      leaderMs_ += hopMs_;
       if (leaderMs_ > peakLeaderMs_) {
         peakLeaderMs_ = leaderMs_;
       }
       gapMs_ = 0.f;
       if (leaderMs_ >= kLeaderNeedMs) {
         found_ = true;
-        Serial.printf("Scout FOUND leader %.0fms at t=%.2fs\n", leaderMs_,
-                      static_cast<float>(onsetIndex_) * dtMs_ * 0.001f);
+        Serial.printf("Scout FOUND leader %.0fms at t=%.2fs (g-ratio)\n", leaderMs_,
+                      static_cast<float>(onsetIndex_) / fs_);
         return true;
       }
       return false;
@@ -193,22 +228,22 @@ class ToneScout {
     if (!haveOnset_) {
       return false;
     }
-    gapMs_ += dtMs_;
+    gapMs_ += hopMs_;
     if (gapMs_ > kLeaderGapMs) {
       haveOnset_ = false;
       leaderMs_ = 0.f;
       gapMs_ = 0.f;
+      onsetIndex_ = 0;
     }
     return false;
   }
 
   void logSummary(const char* tag) const {
-    const float avg = nTone_ > 0 ? freqSum_ / static_cast<float>(nTone_) : 0.f;
-    const float secs = static_cast<float>(index_) * dtMs_ * 0.001f;
+    const float secs = fs_ > 0.f ? static_cast<float>(index_) / fs_ : 0.f;
+    const float avgR = nHop_ > 0 ? sumRatio_ / static_cast<float>(nHop_) : 0.f;
     Serial.printf(
-        "Scout %s: %.1fs avgHz=%.0f leader%%=%.0f sync%%=%.0f peakLead=%.0fms found=%d\n", tag, secs, avg,
-        nTone_ ? 100.f * static_cast<float>(nLeader_) / static_cast<float>(nTone_) : 0.f,
-        nTone_ ? 100.f * static_cast<float>(nSync_) / static_cast<float>(nTone_) : 0.f, peakLeaderMs_,
+        "Scout %s: %.1fs gRatio=%.2f leaderHop%%=%.0f peakLead=%.0fms found=%d\n", tag, secs, avgR,
+        nHop_ ? 100.f * static_cast<float>(nLeaderHop_) / static_cast<float>(nHop_) : 0.f, peakLeaderMs_,
         found_ ? 1 : 0);
   }
 
@@ -217,18 +252,47 @@ class ToneScout {
   uint32_t index() const { return index_; }
 
  private:
-  SstvDemod demod_;
-  float dtMs_ = 1000.f / 22050.f;
+  static constexpr int kWinMax = 512;
+
+  float goertzel(float coeff) const {
+    float s0 = 0.f;
+    float s1 = 0.f;
+    float s2 = 0.f;
+    // Oldest sample is at head_ once the ring is full.
+    int i = head_;
+    for (int n = 0; n < winN_; ++n) {
+      s0 = win_[i] * hann_[n] + coeff * s1 - s2;
+      s2 = s1;
+      s1 = s0;
+      i += 1;
+      if (i >= winN_) {
+        i = 0;
+      }
+    }
+    return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+  }
+
+  float fs_ = 22050.f;
+  float hopMs_ = 10.f;
+  int winN_ = 441;
+  int hopN_ = 220;
+  int head_ = 0;
+  int fill_ = 0;
+  int sinceHop_ = 0;
+  float win_[kWinMax] = {0};
+  float hann_[kWinMax] = {0};
+  float coeff1900_ = 0.f;
+  float coeff1200_ = 0.f;
+  float coeff900_ = 0.f;
   float leaderMs_ = 0.f;
   float gapMs_ = 0.f;
   bool found_ = false;
   bool haveOnset_ = false;
   uint32_t onsetIndex_ = 0;
   uint32_t index_ = 0;
-  uint32_t nTone_ = 0;
-  uint32_t nLeader_ = 0;
-  uint32_t nSync_ = 0;
-  float freqSum_ = 0.f;
+  uint32_t nHop_ = 0;
+  uint32_t nLeaderHop_ = 0;
+  float sumRatio_ = 0.f;
   float peakLeaderMs_ = 0.f;
 };
 
@@ -244,6 +308,9 @@ class SstvPcmOut : public AudioOutput {
   int budget = 0;
   OutMode mode = OutMode::Decode;
   uint32_t skipLeft = 0;
+  // After a tone-scan seek-back, ignore this many decoder-rate samples so
+  // pre-header noise cannot false-trigger mode detect before the real VIS.
+  uint32_t syncGateLeft = 0;
   int sampleHz = 22050;  // public mirror of protected AudioOutput::hertz
   bool rateLogged = false;
 
@@ -265,7 +332,7 @@ class SstvPcmOut : public AudioOutput {
     demod.reset(sstvSampleRateHz());
     level.reset();
     if (!rateLogged) {
-      Serial.printf("MP3 pcm %d Hz, %u ch\n", hz, static_cast<unsigned>(channels));
+      Serial.printf("Offline pcm %d Hz, %u ch\n", hz, static_cast<unsigned>(channels));
       rateLogged = true;
     }
     return true;
@@ -307,7 +374,13 @@ class SstvPcmOut : public AudioOutput {
     if (!decoder) {
       return false;
     }
-    resampler.push(mono, [&](float s) { decoder->feed(s); });
+    resampler.push(mono, [&](float s) {
+      if (syncGateLeft > 0) {
+        syncGateLeft -= 1;
+        return;
+      }
+      decoder->feed(s);
+    });
     return true;
   }
 };
@@ -324,6 +397,7 @@ struct WavState {
   uint16_t bufLen = 0;
   uint16_t bufPos = 0;
   bool open = false;
+  uint32_t syncGateLeft = 0;
   SstvDemod demod;
   Resampler resampler;
   LevelFix level;
@@ -535,68 +609,119 @@ bool finishWavToneScan() {
   }
   Serial.printf("Tone scan onset@%lu src frames, rewind to byte %lu\n", static_cast<unsigned long>(onsetSrc),
                 static_cast<unsigned long>(seekBytes));
+  // Same pre-header sync gate as the compressed path (decoder-rate samples).
+  const float gateSec = kSeekBackSec > 0.25f ? (kSeekBackSec - 0.2f) : 0.f;
+  gWav.syncGateLeft = static_cast<uint32_t>(sstvSampleRateHz() * gateSec + 0.5f);
   return true;
 }
 
 }  // namespace
 
-bool OfflineJob::beginMp3(const char* path) {
-  stopMp3();
-  auto* file = new AudioFileSourceSD(path);
-  if (!file->isOpen()) {
-    delete file;
-    return false;
-  }
-  auto* id3 = new AudioFileSourceID3(file);
-  auto* buf = new AudioFileSourceBuffer(id3, kMp3BufBytes);
+bool OfflineJob::beginCompressed(const char* path) {
+  stopCompressed();
   auto* out = new SstvPcmOut();
-  const size_t preBytes = AudioGeneratorMP3::preAllocSize();
-  void* pre = preBytes ? std::malloc(preBytes) : nullptr;
-  auto* mp3 = pre ? new AudioGeneratorMP3(pre, preBytes) : new AudioGeneratorMP3();
   out->decoder = &pipelineDecoder();
   out->scout = &gMp3Scout;
   out->demod.reset(sstvSampleRateHz());
   out->resampler.reset(44100.f, sstvSampleRateHz());
   out->level.reset();
   out->rateLogged = false;
-  mp3src_ = file;
-  mp3id3_ = id3;
-  mp3buf_ = buf;
-  mp3out_ = out;
-  mp3_ = mp3;
-  mp3pre_ = pre;
-  if (!mp3->begin(buf, out)) {
-    stopMp3();
+  out_ = out;
+
+  if (codec_ == Codec::Mp3) {
+    auto* file = new AudioFileSourceSD(path);
+    if (!file->isOpen()) {
+      delete file;
+      stopCompressed();
+      return false;
+    }
+    auto* id3 = new AudioFileSourceID3(file);
+    auto* buf = new AudioFileSourceBuffer(id3, kMp3BufBytes);
+    const size_t preBytes = AudioGeneratorMP3::preAllocSize();
+    void* pre = preBytes ? std::malloc(preBytes) : nullptr;
+    auto* mp3 = pre ? new AudioGeneratorMP3(pre, preBytes) : new AudioGeneratorMP3();
+    src_ = file;
+    id3_ = id3;
+    buf_ = buf;
+    gen_ = mp3;
+    pre_ = pre;
+    if (!mp3->begin(buf, out)) {
+      stopCompressed();
+      return false;
+    }
+    return true;
+  }
+
+  // AAC: raw ADTS (.aac) or demuxed M4A (.m4a).
+  const char* dot = std::strrchr(path, '.');
+  const bool isM4a = dot && strcasecmp(dot, ".m4a") == 0;
+  AudioFileSource* file = nullptr;
+  if (isM4a) {
+    auto* m4a = new AudioFileSourceM4A(path);
+    if (!m4a->isOpen()) {
+      delete m4a;
+      stopCompressed();
+      return false;
+    }
+    file = m4a;
+    src_ = m4a;
+  } else {
+    auto* sd = new AudioFileSourceSD(path);
+    if (!sd->isOpen()) {
+      delete sd;
+      stopCompressed();
+      return false;
+    }
+    auto* buf = new AudioFileSourceBuffer(sd, kMp3BufBytes);
+    src_ = sd;
+    buf_ = buf;
+    file = buf;
+  }
+
+  auto* aac = new AudioGeneratorAAC();
+  gen_ = aac;
+  if (!aac->begin(file, out)) {
+    stopCompressed();
     return false;
   }
   return true;
 }
 
-void OfflineJob::stopMp3() {
-  if (mp3_) {
-    static_cast<AudioGeneratorMP3*>(mp3_)->stop();
-    delete static_cast<AudioGeneratorMP3*>(mp3_);
-    mp3_ = nullptr;
+void OfflineJob::stopCompressed() {
+  if (gen_) {
+    if (codec_ == Codec::Mp3) {
+      static_cast<AudioGeneratorMP3*>(gen_)->stop();
+      delete static_cast<AudioGeneratorMP3*>(gen_);
+    } else if (codec_ == Codec::Aac) {
+      static_cast<AudioGeneratorAAC*>(gen_)->stop();
+      delete static_cast<AudioGeneratorAAC*>(gen_);
+    }
+    gen_ = nullptr;
   }
-  if (mp3buf_) {
-    delete static_cast<AudioFileSourceBuffer*>(mp3buf_);
-    mp3buf_ = nullptr;
+  if (buf_) {
+    delete static_cast<AudioFileSourceBuffer*>(buf_);
+    buf_ = nullptr;
   }
-  if (mp3id3_) {
-    delete static_cast<AudioFileSourceID3*>(mp3id3_);
-    mp3id3_ = nullptr;
+  if (id3_) {
+    delete static_cast<AudioFileSourceID3*>(id3_);
+    id3_ = nullptr;
   }
-  if (mp3src_) {
-    delete static_cast<AudioFileSourceSD*>(mp3src_);
-    mp3src_ = nullptr;
+  if (src_) {
+    if (codec_ == Codec::Aac) {
+      // May be M4A or SD; both derive from AudioFileSource.
+      delete static_cast<AudioFileSource*>(src_);
+    } else {
+      delete static_cast<AudioFileSourceSD*>(src_);
+    }
+    src_ = nullptr;
   }
-  if (mp3out_) {
-    delete static_cast<SstvPcmOut*>(mp3out_);
-    mp3out_ = nullptr;
+  if (out_) {
+    delete static_cast<SstvPcmOut*>(out_);
+    out_ = nullptr;
   }
-  if (mp3pre_) {
-    std::free(mp3pre_);
-    mp3pre_ = nullptr;
+  if (pre_) {
+    std::free(pre_);
+    pre_ = nullptr;
   }
 }
 
@@ -611,7 +736,7 @@ bool OfflineJob::start(const char* path) {
   error_[0] = 0;
   cancel_ = false;
   stage_ = OfflineJob::Stage::Scan;
-  mp3SkipLeft_ = 0;
+  skipLeft_ = 0;
   pipelineSetLive(false);
   vTaskDelay(pdMS_TO_TICKS(50));
   pipelineDecoder().reset();
@@ -623,16 +748,23 @@ bool OfflineJob::start(const char* path) {
   const char* base = std::strrchr(path, '/');
   std::snprintf(name_, sizeof(name_), "%s", base ? base + 1 : path);
   const char* dot = std::strrchr(name_, '.');
-  isMp3_ = dot && strcasecmp(dot, ".mp3") == 0;
+  codec_ = Codec::None;
+  if (dot) {
+    if (strcasecmp(dot, ".mp3") == 0) {
+      codec_ = Codec::Mp3;
+    } else if (strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0) {
+      codec_ = Codec::Aac;
+    }
+  }
 
-  if (isMp3_) {
+  if (codec_ != Codec::None) {
     gMp3Scout.reset(sstvSampleRateHz());
-    if (!beginMp3(path_)) {
-      std::snprintf(error_, sizeof(error_), "Cannot play MP3");
+    if (!beginCompressed(path_)) {
+      std::snprintf(error_, sizeof(error_), codec_ == Codec::Mp3 ? "Cannot play MP3" : "Cannot play AAC");
       cleanup(true);
       return false;
     }
-    auto* out = static_cast<SstvPcmOut*>(mp3out_);
+    auto* out = static_cast<SstvPcmOut*>(out_);
     out->mode = OutMode::Scan;
     out->scout = &gMp3Scout;
   } else if (!openWav(path_)) {
@@ -652,26 +784,26 @@ bool OfflineJob::start(const char* path) {
 bool OfflineJob::feedSlice() {
   SstvDecoder& decoder = pipelineDecoder();
 
-  if (isMp3_) {
-    auto* mp3 = static_cast<AudioGeneratorMP3*>(mp3_);
-    auto* out = static_cast<SstvPcmOut*>(mp3out_);
-    if (!mp3 || !out) {
+  if (codec_ != Codec::None) {
+    auto* gen = static_cast<AudioGenerator*>(gen_);
+    auto* out = static_cast<SstvPcmOut*>(out_);
+    if (!gen || !out) {
       return false;
     }
 
     if (stage_ == OfflineJob::Stage::Scan) {
       out->mode = OutMode::Scan;
       out->budget = kScanBudget;
-      if (!mp3->isRunning() || !mp3->loop()) {
+      if (!gen->isRunning() || !gen->loop()) {
         // No leader found ? decode from the start anyway.
-        gMp3Scout.logSummary("MP3-end");
+        gMp3Scout.logSummary("cmp-end");
         Serial.println("Tone scan: no leader, decode from start");
-        stopMp3();
+        stopCompressed();
         gMp3Scout.reset(sstvSampleRateHz());
-        if (!beginMp3(path_)) {
+        if (!beginCompressed(path_)) {
           return false;
         }
-        out = static_cast<SstvPcmOut*>(mp3out_);
+        out = static_cast<SstvPcmOut*>(out_);
         out->mode = OutMode::Decode;
         out->decoder = &decoder;
         stage_ = OfflineJob::Stage::Decode;
@@ -679,25 +811,23 @@ bool OfflineJob::feedSlice() {
         return true;
       }
       if (gMp3Scout.found()) {
-        gMp3Scout.logSummary("MP3-hit");
+        gMp3Scout.logSummary("cmp-hit");
         const uint32_t onset = gMp3Scout.onsetIndex();
         // Scout index is at decoder rate; ConsumeSample skip is at source rate.
-        // Approximate: treat onset in decoder samples ? source samples after
-        // resampler when rates differ ? use ratio from last SetRate.
         const float inHz = out->sampleHz > 0 ? static_cast<float>(out->sampleHz) : 44100.f;
         const float ratio = inHz / sstvSampleRateHz();
         const uint32_t onsetSrc = static_cast<uint32_t>(static_cast<float>(onset) * ratio + 0.5f);
         const uint32_t marginSrc = static_cast<uint32_t>(inHz * kSeekBackSec + 0.5f);
-        mp3SkipLeft_ = onsetSrc > marginSrc ? onsetSrc - marginSrc : 0;
-        Serial.printf("Tone scan MP3 onset@%lu, skip %lu src samples\n", static_cast<unsigned long>(onsetSrc),
-                      static_cast<unsigned long>(mp3SkipLeft_));
-        stopMp3();
-        if (!beginMp3(path_)) {
+        skipLeft_ = onsetSrc > marginSrc ? onsetSrc - marginSrc : 0;
+        Serial.printf("Tone scan onset@%lu, skip %lu src samples\n", static_cast<unsigned long>(onsetSrc),
+                      static_cast<unsigned long>(skipLeft_));
+        stopCompressed();
+        if (!beginCompressed(path_)) {
           return false;
         }
-        out = static_cast<SstvPcmOut*>(mp3out_);
+        out = static_cast<SstvPcmOut*>(out_);
         out->mode = OutMode::Skip;
-        out->skipLeft = mp3SkipLeft_;
+        out->skipLeft = skipLeft_;
         out->decoder = &decoder;
         pipelineDecoder().reset();
         PipeEvent stale;
@@ -712,30 +842,32 @@ bool OfflineJob::feedSlice() {
     if (stage_ == OfflineJob::Stage::Skip) {
       out->mode = OutMode::Skip;
       out->budget = kScanBudget;
-      if (!mp3->isRunning() || !mp3->loop()) {
+      if (!gen->isRunning() || !gen->loop()) {
         return false;
       }
       if (out->skipLeft == 0) {
         out->mode = OutMode::Decode;
         out->demod.reset(sstvSampleRateHz());
         out->level.reset();
-        // Keep resampler continuous from skip; reset to avoid edge glitch.
         out->resampler.reset(static_cast<float>(out->sampleHz > 0 ? out->sampleHz : 44100), sstvSampleRateHz());
+        // Release ~0.2 s before scouted onset (seek-back is kSeekBackSec).
+        const float gateSec = kSeekBackSec > 0.25f ? (kSeekBackSec - 0.2f) : 0.f;
+        out->syncGateLeft = static_cast<uint32_t>(sstvSampleRateHz() * gateSec + 0.5f);
         stage_ = OfflineJob::Stage::Decode;
-        Serial.println("MP3 skip done, decoding");
+        Serial.printf("Compressed skip done, decode (sync gate %.2fs)\n", gateSec);
       }
       return true;
     }
 
     out->mode = OutMode::Decode;
     out->budget = decoder.inImage() ? kDecodeBudget : kHuntBudget;
-    if (!mp3->isRunning()) {
+    if (!gen->isRunning()) {
       return false;
     }
-    if (!mp3->loop()) {
+    if (!gen->loop()) {
       return false;
     }
-    return mp3->isRunning();
+    return gen->isRunning();
   }
 
   // WAV
@@ -771,7 +903,13 @@ bool OfflineJob::feedSlice() {
   int budget = decoder.inImage() ? kDecodeBudget : kHuntBudget;
   float sample = 0.f;
   while (budget-- > 0 && readWavMono(sample)) {
-    gWav.resampler.push(sample, [&](float s) { decoder.feed(s); });
+    gWav.resampler.push(sample, [&](float s) {
+      if (gWav.syncGateLeft > 0) {
+        gWav.syncGateLeft -= 1;
+        return;
+      }
+      decoder.feed(s);
+    });
   }
   return wavHasMore();
 }
@@ -804,8 +942,8 @@ float OfflineJob::progress() const {
   if (!running_) {
     return 0.f;
   }
-  if (isMp3_ && mp3src_) {
-    auto* src = static_cast<AudioFileSource*>(mp3src_);
+  if (codec_ != Codec::None && src_) {
+    auto* src = static_cast<AudioFileSource*>(src_);
     const uint32_t size = src->getSize();
     if (size == 0) {
       return 0.f;
@@ -819,7 +957,7 @@ float OfflineJob::progress() const {
 }
 
 void OfflineJob::cleanup(bool reopenLive) {
-  stopMp3();
+  stopCompressed();
   if (gWav.open) {
     gWav.file.close();
     gWav.open = false;
@@ -829,9 +967,9 @@ void OfflineJob::cleanup(bool reopenLive) {
   gWav.clearBuf();
   running_ = false;
   cancel_ = false;
-  isMp3_ = false;
+  codec_ = Codec::None;
   stage_ = OfflineJob::Stage::Scan;
-  mp3SkipLeft_ = 0;
+  skipLeft_ = 0;
   pipelineDecoder().reset();
   pipelineSetLive(false);
   (void)reopenLive;

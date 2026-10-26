@@ -610,10 +610,10 @@ void drawFilesTab() {
   }
   if (fileCount == 0) {
     d.setTextColor(kText, kPanel);
-    d.drawString("No WAV/MP3 found", 16, 96);
+    d.drawString("No audio files found", 16, 96);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kPanel);
-    d.drawString("Put files in / or /audio.", 16, 124);
+    d.drawString("WAV/MP3/M4A in / or /audio.", 16, 124);
     markDirty();
     return;
   }
@@ -641,7 +641,7 @@ void drawFilesTab() {
     const bool sel = idx == fileSel;
     d.fillRoundRect(kListX, y, kListW, kRowH - 4, 3, sel ? 0x0451 : 0x18C3);
     d.setTextColor(kText, sel ? 0x0451 : 0x18C3);
-    // Keep ".wav"/".mp3" visible when the stem is too long for the row.
+    // Keep the extension visible when the stem is too long for the row.
     char shown[28];
     const char* name = files[idx].name;
     const size_t nameLen = std::strlen(name);

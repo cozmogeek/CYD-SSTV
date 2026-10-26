@@ -43,7 +43,7 @@ The SD slot is the board’s VSPI socket (CS GPIO 5). Format the card FAT32.
 While idle the panel is a level meter. A VIS header replaces it with the image and a STOP control. The gear in the top right opens settings:
 
 - **Audio** — live waveform and the same level meter, for setting the radio’s output.
-- **Files** — WAV or MP3 on the card (`/`, `/audio`, or `/sstv`). Decode plays the file through the same decoder and saves each picture it finds.
+- **Files** — WAV, MP3, M4A, or AAC on the card (`/`, `/audio`, or `/sstv`). Decode plays the file through the same decoder and saves each picture it finds.
 
 The LED is green while listening, red while a picture is coming in, and blue in settings.
 

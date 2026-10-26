@@ -1,7 +1,7 @@
 This application is an SSTV decoder for the ESP32-2432S028 "CYD" device. It should use platform.io to build in VSCode.
 SSTV decode uses a vendored PicoSSTV core (lib/picosstv, MIT) that supports
 Martin, Scottie, Robot, SC2, and PD. Robot36 is the primary target. Mode lock
-is by line-sync timing (not VIS). CYD UI, ADC, offline WAV/MP3, and BMP save
+is by line-sync timing (not VIS). CYD UI, ADC, offline WAV/MP3/M4A, and BMP save
 stay in this project.
 It should monitor the audio input and decode image signals in realtime when it receives a valid VIS header, showing the image on the screen as it is decoded.
 It should save the incoming images to the SD card.
@@ -11,7 +11,7 @@ Since the device has a small amount of memory i assume it will need to save the 
 It should use audio input from GPIO 35.
 There should be a gear icon in the top right corner of the screen that opens a config panel. inside there should be an audio tab that shows a live waveform of the incoming sound, and a sound level meter so the user can adjust the audio output from their radio so it's not too loud/clipping.
 
-Inside the settings panel it should have an "offline decoder" that can process audio files stored on the SD card. it should let you choose a file (mp3 or wav) and decode the image on the fly.
+Inside the settings panel it should have an "offline decoder" that can process audio files stored on the SD card. it should let you choose a file (mp3, wav, m4a, or aac) and decode the image on the fly.
 
 display an audio-level meter while idle, then automatically switch to the incoming SSTV image when a valid VIS header is detected. 
 
