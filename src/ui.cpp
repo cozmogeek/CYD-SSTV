@@ -54,6 +54,31 @@ int16_t viewLastX = 0;
 int16_t viewLastY = 0;
 uint32_t viewGestureAt = 0;
 
+// Files / Images list gestures + delete confirm.
+bool listTouching = false;
+bool listMoved = false;
+int16_t listStartX = 0;
+int16_t listStartY = 0;
+int16_t listLastX = 0;
+int16_t listLastY = 0;
+uint32_t listGestureAt = 0;
+bool deleteConfirm = false;
+
+constexpr int kListX = 8;
+constexpr int kListW = 214;
+constexpr int kBtnX = 230;
+constexpr int kBtnW = 82;
+constexpr int kListRows = 7;
+constexpr int kListRowH = 22;
+constexpr int kListTop = 78;
+constexpr int kListArrowH = 28;
+constexpr int kListActH = 30;
+constexpr int kMaxListFiles = 64;
+
+inline int listArrowUpY() { return kListTop; }
+inline int listArrowDownY() { return kListTop + kListArrowH + 4; }
+inline int listActY() { return kScreenH - kListActH - 4; }
+
 bool holding = false;
 bool stopPainted = false;
 bool toastPainted = false;
@@ -68,7 +93,7 @@ char savedPath[80] = {0};
 char modeName[16] = {0};
 char toast[72] = {0};
 
-AudioFileInfo files[36];
+AudioFileInfo files[kMaxListFiles];
 int fileCount = 0;
 int fileSel = 0;
 int fileTop = 0;
@@ -297,6 +322,9 @@ void enterSettings() {
   toast[0] = 0;
   settingsDrawn = false;
   fileError[0] = 0;
+  deleteConfirm = false;
+  listTouching = false;
+  listMoved = false;
   // Live mic must not keep painting decode lines over the file menu.
   pipelineSetLive(false);
   pipelineDecoder().reset();
@@ -554,12 +582,12 @@ void clampFileSel() {
 }
 
 void rescanFiles() {
-  fileCount = listAudioFiles(files, 36);
+  fileCount = listAudioFiles(files, kMaxListFiles);
   clampFileSel();
 }
 
 void rescanImages() {
-  fileCount = listImageFiles(files, 36);
+  fileCount = listImageFiles(files, kMaxListFiles);
   clampFileSel();
 }
 
@@ -893,7 +921,8 @@ void drawAudioTab(bool full) {
 
 void drawFileNameRow(lgfx::LovyanGFX& d, int idx, int y, int listX, int listW) {
   const bool sel = idx == fileSel;
-  d.fillRoundRect(listX, y, listW, 24, 3, sel ? 0x0451 : 0x18C3);
+  const int rowH = kListRowH - 2;
+  d.fillRoundRect(listX, y, listW, rowH, 3, sel ? 0x0451 : 0x18C3);
   d.setTextColor(kText, sel ? 0x0451 : 0x18C3);
   char shown[28];
   const char* name = files[idx].name;
@@ -913,6 +942,26 @@ void drawFileNameRow(lgfx::LovyanGFX& d, int idx, int y, int listX, int listW) {
   d.drawString(shown, listX + 6, y + 2);
 }
 
+void drawArrowUp(lgfx::LovyanGFX& d, int cx, int cy, uint16_t color) {
+  d.fillTriangle(cx, cy - 7, cx - 9, cy + 6, cx + 9, cy + 6, color);
+}
+
+void drawArrowDown(lgfx::LovyanGFX& d, int cx, int cy, uint16_t color) {
+  d.fillTriangle(cx, cy + 7, cx - 9, cy - 6, cx + 9, cy - 6, color);
+}
+
+void clampListWindow() {
+  if (fileSel < fileTop) {
+    fileTop = fileSel;
+  }
+  if (fileSel >= fileTop + kListRows) {
+    fileTop = fileSel - kListRows + 1;
+  }
+  if (fileTop < 0) {
+    fileTop = 0;
+  }
+}
+
 void drawListTab(bool images) {
   auto& d = draw();
   d.fillRect(0, 76, kScreenW, kScreenH - 76, kPanel);
@@ -924,6 +973,7 @@ void drawListTab(bool images) {
     return;
   }
   if (fileCount == 0) {
+    deleteConfirm = false;
     d.setTextColor(kText, kPanel);
     d.drawString(images ? "No images found" : "No audio files found", 16, 96);
     d.setFont(&fonts::Font0);
@@ -932,39 +982,68 @@ void drawListTab(bool images) {
     markDirty();
     return;
   }
-  constexpr int kListX = 8;
-  constexpr int kListW = 214;
-  constexpr int kBtnX = 230;
-  constexpr int kBtnW = 82;
-  constexpr int kRows = 4;
-  constexpr int kRowH = 28;
-  constexpr int kListTop = 80;
 
-  if (fileSel < fileTop) {
-    fileTop = fileSel;
-  }
-  if (fileSel >= fileTop + kRows) {
-    fileTop = fileSel - kRows + 1;
-  }
-  for (int i = 0; i < kRows; ++i) {
-    const int idx = fileTop + i;
-    if (idx >= fileCount) {
-      break;
+  clampListWindow();
+
+  constexpr uint16_t kBtnFace = 0x2945;
+  constexpr uint16_t kBtnDisabled = 0x14A3;
+  const int upY = listArrowUpY();
+  const int downY = listArrowDownY();
+  const int actY = listActY();
+
+  // Shared by Files and Images: grey arrows show whether more items exist.
+  const bool atTop = (fileSel <= 0);
+  const bool atBottom = (fileSel >= fileCount - 1);
+  d.fillRoundRect(kBtnX, upY, kBtnW, kListArrowH, 3, atTop ? kBtnDisabled : kBtnFace);
+  d.fillRoundRect(kBtnX, downY, kBtnW, kListArrowH, 3, atBottom ? kBtnDisabled : kBtnFace);
+  drawArrowUp(d, kBtnX + kBtnW / 2, upY + kListArrowH / 2, atTop ? kDim : kText);
+  drawArrowDown(d, kBtnX + kBtnW / 2, downY + kListArrowH / 2, atBottom ? kDim : kText);
+
+  if (images && deleteConfirm) {
+    // Confirmation copy in the list area; Yes/No on the right.
+    d.fillRoundRect(kListX, kListTop, kListW, kListRows * kListRowH - 2, 4, 0x18C3);
+    d.setFont(&fonts::Font2);
+    d.setTextColor(kText, 0x18C3);
+    d.drawString("Permanently delete", kListX + 8, kListTop + 10);
+    const char* name = (fileSel >= 0 && fileSel < fileCount) ? files[fileSel].name : "";
+    char shown[28];
+    const size_t nameLen = std::strlen(name);
+    if (nameLen + 1 < sizeof(shown)) {
+      std::snprintf(shown, sizeof(shown), "%s?", name);
+    } else {
+      std::snprintf(shown, sizeof(shown), "%.20s~?", name);
     }
-    drawFileNameRow(d, idx, kListTop + i * kRowH, kListX, kListW);
+    d.setTextColor(kYellow, 0x18C3);
+    d.drawString(shown, kListX + 8, kListTop + 36);
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kDim, 0x18C3);
+    d.drawString("This cannot be undone.", kListX + 8, kListTop + 66);
+
+    constexpr int kHalf = 28;
+    d.fillRoundRect(kBtnX, actY - kHalf - 4, kBtnW, kHalf, 4, kRed);
+    d.fillRoundRect(kBtnX, actY, kBtnW, kListActH, 4, kBtnFace);
+    d.setFont(&fonts::Font2);
+    d.setTextColor(kText, kRed);
+    d.drawString("Yes", kBtnX + 26, actY - kHalf + 4);
+    d.setTextColor(kText, kBtnFace);
+    d.drawString("No", kBtnX + 30, actY + 5);
+  } else {
+    for (int i = 0; i < kListRows; ++i) {
+      const int idx = fileTop + i;
+      if (idx >= fileCount) {
+        break;
+      }
+      drawFileNameRow(d, idx, kListTop + i * kListRowH, kListX, kListW);
+    }
+
+    d.fillRoundRect(kBtnX, actY, kBtnW, kListActH, 4, images ? kRed : kGreen);
+    d.setTextColor(images ? kText : kBlack, images ? kRed : kGreen);
+    d.drawString(images ? "Delete" : "Decode", kBtnX + (images ? 12 : 10), actY + 5);
   }
-  d.fillRoundRect(kBtnX, 80, kBtnW, 28, 3, 0x2945);
-  d.fillRoundRect(kBtnX, 114, kBtnW, 28, 3, 0x2945);
-  d.fillRoundRect(kBtnX, 176, kBtnW, 36, 4, images ? kRed : kGreen);
-  d.setTextColor(kText, 0x2945);
-  d.drawString("Up", kBtnX + 26, 84);
-  d.drawString("Down", kBtnX + 16, 118);
-  d.setTextColor(images ? kText : kBlack, images ? kRed : kGreen);
-  d.drawString(images ? "Delete" : "Decode", kBtnX + (images ? 12 : 10), 184);
-  if (fileError[0]) {
+  if (fileError[0] && !(images && deleteConfirm)) {
     d.setFont(&fonts::Font0);
     d.setTextColor(kRed, kPanel);
-    d.drawString(fileError, 10, 220);
+    d.drawString(fileError, 10, kScreenH - 12);
   }
   markDirty();
 }
@@ -1029,6 +1108,172 @@ void drawDecodeChrome() {
   }
 }
 
+void moveListSel(int delta) {
+  if (fileCount <= 0) {
+    return;
+  }
+  fileSel += delta;
+  if (fileSel < 0) {
+    fileSel = 0;
+  } else if (fileSel >= fileCount) {
+    fileSel = fileCount - 1;
+  }
+  deleteConfirm = false;
+  clampListWindow();
+  settingsDrawn = false;
+}
+
+void confirmDeleteSelected() {
+  fileError[0] = 0;
+  if (fileCount <= 0 || fileSel < 0 || fileSel >= fileCount) {
+    deleteConfirm = false;
+    settingsDrawn = false;
+    return;
+  }
+  if (deleteStorageFile(files[fileSel].path)) {
+    rescanImages();
+    std::snprintf(fileError, sizeof(fileError), "Deleted");
+  } else {
+    std::snprintf(fileError, sizeof(fileError), "Delete failed");
+  }
+  deleteConfirm = false;
+  settingsDrawn = false;
+}
+
+void onListTap(int x, int y) {
+  if (x >= kScreenW - 48 && y <= 40) {
+    enterIdle();
+    return;
+  }
+  if (y >= 40 && y <= 72) {
+    Tab next = Tab::Audio;
+    if (x >= 190) {
+      next = Tab::Images;
+    } else if (x >= 98) {
+      next = Tab::Files;
+    }
+    if (next != tab) {
+      tab = next;
+      fileError[0] = 0;
+      deleteConfirm = false;
+      settingsDrawn = false;
+    }
+    return;
+  }
+  if (fileCount <= 0) {
+    return;
+  }
+
+  const int upY = listArrowUpY();
+  const int downY = listArrowDownY();
+  const int actY = listActY();
+
+  if (x >= kBtnX - 2) {
+    if (y >= upY && y < upY + kListArrowH) {
+      moveListSel(-1);
+      return;
+    }
+    if (y >= downY && y < downY + kListArrowH) {
+      moveListSel(1);
+      return;
+    }
+    if (tab == Tab::Images && deleteConfirm) {
+      constexpr int kHalf = 28;
+      const int yesY = actY - kHalf - 4;
+      if (y >= yesY && y < yesY + kHalf) {
+        confirmDeleteSelected();
+        return;
+      }
+      if (y >= actY && y < actY + kListActH) {
+        deleteConfirm = false;
+        settingsDrawn = false;
+        return;
+      }
+    } else if (y >= actY - 4) {
+      fileError[0] = 0;
+      if (tab == Tab::Files) {
+        if (offline.start(files[fileSel].path)) {
+          enterDecode(true);
+        } else {
+          std::snprintf(fileError, sizeof(fileError), "%s", offline.error());
+          settingsDrawn = false;
+        }
+      } else {
+        deleteConfirm = true;
+        settingsDrawn = false;
+      }
+      return;
+    }
+  }
+
+  const int listBottom = kListTop + kListRows * kListRowH;
+  if (x < kBtnX - 4 && y >= kListTop && y < listBottom) {
+    const int row = (y - kListTop) / kListRowH;
+    const int idx = fileTop + row;
+    if (idx >= 0 && idx < fileCount) {
+      fileSel = idx;
+      deleteConfirm = false;
+      if (tab == Tab::Images) {
+        enterImageView();
+      } else {
+        settingsDrawn = false;
+      }
+    }
+  }
+}
+
+void pollListGesture() {
+  uint16_t tx = 0;
+  uint16_t ty = 0;
+  const bool down = tft.getTouch(&tx, &ty);
+  const uint32_t now = millis();
+  if (down) {
+    if (!listTouching) {
+      listTouching = true;
+      listMoved = false;
+      listStartX = static_cast<int16_t>(tx);
+      listStartY = static_cast<int16_t>(ty);
+      listGestureAt = now;
+    }
+    listLastX = static_cast<int16_t>(tx);
+    listLastY = static_cast<int16_t>(ty);
+    if (std::abs(listLastX - listStartX) > 12 || std::abs(listLastY - listStartY) > 12) {
+      listMoved = true;
+    }
+    wasDown = true;
+    return;
+  }
+  if (!listTouching) {
+    wasDown = false;
+    return;
+  }
+  listTouching = false;
+  wasDown = false;
+  const int dx = static_cast<int>(listLastX) - static_cast<int>(listStartX);
+  const int dy = static_cast<int>(listLastY) - static_cast<int>(listStartY);
+  constexpr int kSwipe = 28;
+  const bool inList = listStartX < kBtnX - 4 && listStartY >= kListTop &&
+                      listStartY < kListTop + kListRows * kListRowH;
+  if (inList && listMoved && std::abs(dy) >= kSwipe && std::abs(dy) >= std::abs(dx)) {
+    if (now - listGestureAt < 60) {
+      return;
+    }
+    int steps = std::abs(dy) / kListRowH;
+    if (steps < 1) {
+      steps = 1;
+    }
+    if (steps > 4) {
+      steps = 4;
+    }
+    // Finger up → later files; finger down → earlier files.
+    moveListSel(dy < 0 ? steps : -steps);
+    return;
+  }
+  if (!listMoved || (std::abs(dx) < kSwipe && std::abs(dy) < kSwipe)) {
+    onListTap(listStartX, listStartY);
+  }
+}
+
 void onTap(int x, int y) {
   if (screen == Screen::Idle) {
     if (x >= kScreenW - 48 && y <= 48) {
@@ -1037,6 +1282,7 @@ void onTap(int x, int y) {
     return;
   }
   if (screen == Screen::Settings) {
+    // Files/Images list input is handled by pollListGesture().
     if (x >= kScreenW - 48 && y <= 40) {
       enterIdle();
       return;
@@ -1051,54 +1297,10 @@ void onTap(int x, int y) {
       if (next != tab) {
         tab = next;
         fileError[0] = 0;
+        deleteConfirm = false;
         settingsDrawn = false;
       }
       return;
-    }
-    if ((tab == Tab::Files || tab == Tab::Images) && fileCount > 0) {
-      if (x >= 228) {
-        if (y >= 80 && y < 112) {
-          if (fileSel > 0) {
-            fileSel -= 1;
-          }
-          settingsDrawn = false;
-        } else if (y >= 112 && y < 150) {
-          if (fileSel + 1 < fileCount) {
-            fileSel += 1;
-          }
-          settingsDrawn = false;
-        } else if (y >= 170) {
-          fileError[0] = 0;
-          if (tab == Tab::Files) {
-            if (offline.start(files[fileSel].path)) {
-              enterDecode(true);
-            } else {
-              std::snprintf(fileError, sizeof(fileError), "%s", offline.error());
-              settingsDrawn = false;
-            }
-          } else {
-            // Images: Delete
-            if (deleteStorageFile(files[fileSel].path)) {
-              rescanImages();
-              std::snprintf(fileError, sizeof(fileError), "Deleted");
-            } else {
-              std::snprintf(fileError, sizeof(fileError), "Delete failed");
-            }
-            settingsDrawn = false;
-          }
-        }
-      } else if (x < 222 && y >= 80 && y < 192) {
-        const int row = (y - 80) / 28;
-        const int idx = fileTop + row;
-        if (idx >= 0 && idx < fileCount) {
-          fileSel = idx;
-          if (tab == Tab::Images) {
-            enterImageView();
-          } else {
-            settingsDrawn = false;
-          }
-        }
-      }
     }
     return;
   }
@@ -1209,6 +1411,8 @@ void uiLoop() {
 
   if (screen == Screen::View) {
     pollImageViewerGesture();
+  } else if (screen == Screen::Settings && (tab == Tab::Files || tab == Tab::Images)) {
+    pollListGesture();
   } else {
     int x = 0;
     int y = 0;
