@@ -845,11 +845,11 @@ void pollImageViewerGesture() {
   if (now - viewGestureAt < 80) {
     return;
   }
-  // Any strong swipe cycles. Right/down → next; left/up → previous.
+  // Swipe left/up → next; right/down → previous.
   if (std::abs(dx) >= std::abs(dy)) {
-    showAdjacentImage(dx > 0 ? 1 : -1);
+    showAdjacentImage(dx > 0 ? -1 : 1);
   } else {
-    showAdjacentImage(dy > 0 ? 1 : -1);
+    showAdjacentImage(dy > 0 ? -1 : 1);
   }
 }
 
@@ -1122,40 +1122,45 @@ void onTap(int x, int y) {
   }
 }
 
+// Medium blue / yellow fill / magenta outline for splash branding.
+constexpr uint16_t kSplashBg = 0x1A74;      // ~#1968A8
+constexpr uint16_t kSplashYellow = 0xFFE0;
+constexpr uint16_t kSplashMagenta = 0xF81F;
+
+void drawStrokedString(lgfx::LovyanGFX& d, const char* text, int x, int y, uint16_t fill, uint16_t stroke,
+                       int thick) {
+  for (int dy = -thick; dy <= thick; ++dy) {
+    for (int dx = -thick; dx <= thick; ++dx) {
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      d.setTextColor(stroke);
+      d.drawString(text, x + dx, y + dy);
+    }
+  }
+  d.setTextColor(fill);
+  d.drawString(text, x, y);
+}
+
 void showSplash() {
   auto& d = draw();
-  const int w = tft.width();
-  const int h = tft.height();
-  // Native panel coords only — no transform. Must cover every pixel.
-  d.fillScreen(kBlack);
-  for (int x = 0; x < w; x += 20) {
-    d.fillRect(x, 0, 10, h, (x / 20) & 1 ? kBg : 0x2104);
-  }
-  d.fillRect(0, 0, 24, 24, kRed);           // top-left
-  d.fillRect(w - 24, 0, 24, 24, kYellow);   // top-RIGHT
-  d.fillRect(0, h - 24, 24, 24, kCyan);     // bottom-left
-  d.fillRect(w - 24, h - 24, 24, 24, kGreen); // bottom-RIGHT
-  d.fillRect(w - 16, 0, 16, h, 0xF81F);     // full RIGHT edge (magenta)
-  d.fillRect(0, h - 16, w, 16, 0xFD20);     // full BOTTOM edge (orange)
-  d.setFont(&fonts::Font2);
-  d.setTextColor(kText, kBlack);
-  char line[40];
-  std::snprintf(line, sizeof(line), "%d x %d rot %d", w, h, kDisplayRotation);
-  d.drawString(line, 28, 100);
-  d.drawString("magenta=RIGHT edge", 28, 130);
-  d.drawString("orange=BOTTOM edge", 28, 160);
-#if defined(CYD_PANEL_ILI9341)
-  d.drawString("panel: ILI9341", 28, 190);
-#else
-  d.drawString("panel: ST7789", 28, 190);
-#endif
-  Serial.printf("FULL PANEL TEST %d x %d rot %d  %s\n", w, h, kDisplayRotation,
-#if defined(CYD_PANEL_ILI9341)
-                "ILI9341"
-#else
-                "ST7789"
-#endif
-  );
+  const int cx = kScreenW / 2;
+  const int cy = kScreenH / 2;
+  d.fillScreen(kSplashBg);
+  d.setTextDatum(textdatum_t::middle_center);
+  d.setTextWrap(false);
+
+  // Title — large bold; stroke reads clearly on 320x240 / 240x320.
+  d.setFont(&fonts::FreeSansBold18pt7b);
+  drawStrokedString(d, "CYD SSTV", cx, cy - 36, kSplashYellow, kSplashMagenta, 3);
+
+  d.setFont(&fonts::FreeSansBold12pt7b);
+  drawStrokedString(d, "by", cx, cy + 4, kSplashYellow, kSplashMagenta, 2);
+
+  d.setFont(&fonts::FreeSansBold18pt7b);
+  drawStrokedString(d, "KM7DOS", cx, cy + 44, kSplashYellow, kSplashMagenta, 3);
+
+  d.setTextDatum(textdatum_t::top_left);
 }
 
 }  // namespace
