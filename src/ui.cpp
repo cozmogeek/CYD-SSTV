@@ -10,6 +10,7 @@
 #include "storage.hpp"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD.h>
 
 #include <cmath>
@@ -27,6 +28,8 @@ constexpr uint16_t kYellow = 0xFFE0;
 constexpr uint16_t kRed = 0xF800;
 constexpr uint16_t kCyan = 0x07FF;
 constexpr uint16_t kBlack = 0x0000;
+constexpr uint16_t kTeal = 0x07BB;   // brand accent
+constexpr uint16_t kGpsBlue = 0x241F;  // link up, no fix yet
 
 enum class Screen : uint8_t { Idle, Decode, Settings, View };
 enum class Tab : uint8_t { Audio, Files, Images };
@@ -112,7 +115,37 @@ MeterMark audioMeter;
 int idlePct = -1;
 bool idleClip = false;
 bool idleSdReady = false;
-char idleStatus[48] = {0};
+int idleGpsDrawn = -1;  // -1 unknown; 0 none / 1 link / 2 fix
+bool idleMuted = false;
+int idleVolume = 55;  // 0–100; amp is hot, default mid
+bool idleVolDragging = false;
+int idleVolDrawn = -1;
+bool idleMuteDrawn = true;
+Preferences idlePrefs;
+
+void loadIdleAudioPrefs() {
+  if (!idlePrefs.begin("cydsstv", true)) {
+    return;
+  }
+  idleMuted = idlePrefs.getBool("mute", false);
+  idleVolume = idlePrefs.getInt("vol", 55);
+  idlePrefs.end();
+  if (idleVolume < 0) {
+    idleVolume = 0;
+  }
+  if (idleVolume > 100) {
+    idleVolume = 100;
+  }
+}
+
+void saveIdleAudioPrefs() {
+  if (!idlePrefs.begin("cydsstv", false)) {
+    return;
+  }
+  idlePrefs.putBool("mute", idleMuted);
+  idlePrefs.putInt("vol", idleVolume);
+  idlePrefs.end();
+}
 int audioPct = -1;
 bool audioClip = false;
 uint32_t waveAt = 0;
@@ -169,17 +202,101 @@ bool takeTap(int& x, int& y) {
 
 void drawGear(int cx, int cy, uint16_t color) {
   auto& d = draw();
-  for (int i = 0; i < 8; ++i) {
-    const float a = i * 0.78539816f;
-    const int x1 = cx + static_cast<int>(cosf(a) * 7);
-    const int y1 = cy + static_cast<int>(sinf(a) * 7);
-    const int x2 = cx + static_cast<int>(cosf(a) * 13);
-    const int y2 = cy + static_cast<int>(sinf(a) * 13);
-    d.drawLine(x1, y1, x2, y2, color);
-    d.drawLine(x1 + 1, y1, x2 + 1, y2, color);
+  // Cog: solid hub + rectangular teeth around the rim (not a ship wheel).
+  constexpr int kTeeth = 8;
+  constexpr float kOuter = 12.f;
+  constexpr float kInner = 8.f;
+  constexpr float kToothW = 0.22f;  // half-width of each tooth in radians
+  d.fillCircle(cx, cy, static_cast<int>(kInner), color);
+  for (int i = 0; i < kTeeth; ++i) {
+    const float a = i * (6.2831853f / kTeeth);
+    const float c0 = cosf(a - kToothW);
+    const float s0 = sinf(a - kToothW);
+    const float c1 = cosf(a + kToothW);
+    const float s1 = sinf(a + kToothW);
+    const int x0 = cx + static_cast<int>(c0 * kInner);
+    const int y0 = cy + static_cast<int>(s0 * kInner);
+    const int x1 = cx + static_cast<int>(c1 * kInner);
+    const int y1 = cy + static_cast<int>(s1 * kInner);
+    const int x2 = cx + static_cast<int>(c1 * kOuter);
+    const int y2 = cy + static_cast<int>(s1 * kOuter);
+    const int x3 = cx + static_cast<int>(c0 * kOuter);
+    const int y3 = cy + static_cast<int>(s0 * kOuter);
+    d.fillTriangle(x0, y0, x1, y1, x2, y2, color);
+    d.fillTriangle(x0, y0, x2, y2, x3, y3, color);
   }
-  d.fillCircle(cx, cy, 8, color);
   d.fillCircle(cx, cy, 4, kBg);
+}
+
+// Compact microSD silhouette (body + bevel + contact notches).
+void drawSdIcon(int cx, int cy, uint16_t color) {
+  auto& d = draw();
+  d.fillRoundRect(cx - 8, cy - 9, 16, 18, 2, color);
+  d.fillTriangle(cx - 8, cy - 9, cx - 3, cy - 9, cx - 8, cy - 4, kBg);  // cut corner
+  d.drawLine(cx - 8, cy - 4, cx - 3, cy - 9, color);
+  for (int i = 0; i < 4; ++i) {
+    d.fillRect(cx - 5 + i * 3, cy + 4, 2, 3, kBg);
+  }
+}
+
+// Tiny satellite: body, solar wings, dish.
+void drawSatIcon(int cx, int cy, uint16_t color) {
+  auto& d = draw();
+  d.fillRect(cx - 4, cy - 3, 8, 6, color);           // body
+  d.fillRect(cx - 11, cy - 2, 6, 4, color);           // left wing
+  d.fillRect(cx + 5, cy - 2, 6, 4, color);            // right wing
+  d.drawLine(cx - 11, cy, cx - 5, cy, kBg);
+  d.drawLine(cx + 5, cy, cx + 11, cy, kBg);
+  d.drawCircle(cx + 2, cy - 7, 3, color);             // dish
+  d.drawLine(cx + 1, cy - 4, cx + 2, cy - 5, color);
+}
+
+int gpsUiState() {
+  int y, mo, d, h, mi, s;
+  if (gpsClock(y, mo, d, h, mi, s)) {
+    return 2;
+  }
+  if (gpsLinkUp()) {
+    return 1;
+  }
+  return 0;
+}
+
+uint16_t gpsUiColor(int state) {
+  if (state >= 2) {
+    return kGreen;
+  }
+  if (state == 1) {
+    return kGpsBlue;
+  }
+  return kRed;
+}
+
+// Top-right status: [GPS sat] [SD?] [gear]. Gear always at the end.
+void drawIdleHeaderIcons(bool force) {
+  auto& d = draw();
+  constexpr int kGearX = kScreenW - 20;
+  constexpr int kGearY = 20;
+  constexpr int kSdX = kScreenW - 48;
+  constexpr int kGpsX = kScreenW - 76;
+  constexpr int kIconY = 20;
+
+  const bool sd = storageReady();
+  const int gps = gpsUiState();
+  if (!force && sd == idleSdReady && gps == idleGpsDrawn) {
+    return;
+  }
+
+  // Clear the whole strip left of the gear, then redraw.
+  d.fillRect(kScreenW - 96, 4, 72, 34, kBg);
+  drawSatIcon(kGpsX, kIconY, gpsUiColor(gps));
+  if (sd) {
+    drawSdIcon(kSdX, kIconY, kText);
+  }
+  drawGear(kGearX, kGearY, kText);
+  idleSdReady = sd;
+  idleGpsDrawn = gps;
+  markDirty();
 }
 
 void drawMeter(int x, int y, int w, int h, float level, MeterMark& mark) {
@@ -308,14 +425,20 @@ void settleImage(bool allowSave) {
   }
 }
 
+void applyIdleMonitor() {
+  audioSetMonitor(screen == Screen::Idle && !idleMuted, idleVolume);
+}
+
 void enterIdle() {
   screen = Screen::Idle;
   holding = false;
   settleImage(false);
   idleDrawn = false;
   settingsDrawn = false;
+  idleVolDragging = false;
   pipelineDecoder().reset();
   pipelineSetLive(true);
+  applyIdleMonitor();
   markDirty();
 }
 
@@ -330,6 +453,7 @@ void enterSettings() {
   deleteConfirm = false;
   listTouching = false;
   listMoved = false;
+  audioSetMonitor(false, 0);
   // Live mic must not keep painting decode lines over the file menu.
   pipelineSetLive(false);
   pipelineDecoder().reset();
@@ -350,6 +474,7 @@ void enterDecode(bool fromFile) {
   // if settleImage(true) already ran on End.
   settleImage(false);
   savedPath[0] = 0;
+  audioSetMonitor(false, 0);
   if (fromFile) {
     pipelineSetLive(false);
   }
@@ -509,32 +634,74 @@ void handleEvent(const PipeEvent& ev) {
   }
 }
 
+// Idle monitor controls (fit 320x240 landscape and taller portrait).
+constexpr int kMuteX = 12;
+constexpr int kMuteY = 196;
+constexpr int kMuteBox = 18;
+constexpr int kVolX = 100;
+constexpr int kVolY = 198;
+constexpr int kVolW = kScreenW - kVolX - 16;
+constexpr int kVolH = 22;
+
+void drawIdleMuteVolume(bool force) {
+  auto& d = draw();
+  if (force || idleMuteDrawn != idleMuted) {
+    d.fillRect(kMuteX, kMuteY - 2, 84, kMuteBox + 6, kBg);
+    d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, kText);
+    if (idleMuted) {
+      d.fillRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, kText);
+    }
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kText, kBg);
+    d.drawString("Mute", kMuteX + kMuteBox + 6, kMuteY + 4);
+    idleMuteDrawn = idleMuted;
+    markDirty();
+  }
+  if (force || idleVolDrawn != idleVolume) {
+    d.fillRect(kVolX - 40, kVolY - 14, kVolW + 48, kVolH + 20, kBg);
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kDim, kBg);
+    d.drawString("Vol", kVolX - 28, kVolY + 4);
+    d.drawRoundRect(kVolX, kVolY, kVolW, kVolH, 3, kDim);
+    const int fill = (idleVolume * (kVolW - 4)) / 100;
+    if (fill > 0) {
+      d.fillRoundRect(kVolX + 2, kVolY + 2, fill, kVolH - 4, 2, idleMuted ? kDim : kCyan);
+    }
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d", idleVolume);
+    d.setTextColor(kText, kBg);
+    d.drawString(buf, kVolX + kVolW - 22, kVolY - 12);
+    idleVolDrawn = idleVolume;
+    markDirty();
+  }
+}
+
 void drawIdle(bool full) {
   auto& d = draw();
   if (full) {
     d.fillScreen(kBg);
     d.setFont(&fonts::Font2);
-    d.setTextColor(kText, kBg);
-    d.drawString("SSTV", 12, 10);
-    drawGear(kScreenW - 20, 20, kText);
-    d.setTextColor(kDim, kBg);
-    d.drawString("AUDIO LEVEL", 12, 78);
+    d.setTextColor(kTeal, kBg);
+    d.drawString("CYD SSTV", 12, 6);
+    d.setFont(&fonts::Font0);
+    d.drawString("by KM7DOS", 12, 28);
+    idleSdReady = !storageReady();  // force icon redraw
+    idleGpsDrawn = -1;
+    drawIdleHeaderIcons(true);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
-    idleSdReady = storageReady();
-    d.drawString(idleSdReady ? "SD card OK" : "No SD — can't save", 12, 40);
-    d.drawString("0", 16, 200);
-    d.drawString("yellow", 90, 200);
-    d.drawString("clip", 180, 200);
-    d.setTextColor(kText, kBg);
-    d.drawString("Waiting for VIS", 12, 240);
-    d.setTextColor(kDim, kBg);
-    d.drawString("Peaks in yellow, not clip.", 12, 260);
+    d.drawString("AUDIO LEVEL", 12, 50);
+    d.drawString("0", 16, 148);
+    d.drawString("yellow", 90, 148);
+    d.drawString("clip", 180, 148);
+    d.drawString("Speaker: aim antenna by ear", 12, kScreenH - 14);
     idleMeter.fill = -1;
     idlePct = -1;
     idleClip = false;
-    idleStatus[0] = 0;
+    idleMuteDrawn = !idleMuted;
+    idleVolDrawn = -1;
     idleDrawn = true;
+    drawIdleMuteVolume(true);
     markDirty();
   }
   const AudioLevels levels = audioLevels();
@@ -549,41 +716,71 @@ void drawIdle(bool full) {
   if (pct != idlePct || levels.clip != idleClip) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%d%%", pct);
-    d.fillRect(12, 100, 200, 36, kBg);
+    d.fillRect(12, 64, 200, 34, kBg);
     d.setFont(&fonts::Font4);
     d.setTextColor(levels.clip ? kRed : kText, kBg);
-    d.drawString(buf, 12, 100);
+    d.drawString(buf, 12, 64);
     if (levels.clip) {
       d.setFont(&fonts::Font2);
       d.setTextColor(kRed, kBg);
-      d.drawString("CLIP", 120, 112);
+      d.drawString("CLIP", 120, 76);
     }
     idlePct = pct;
     idleClip = levels.clip;
     markDirty();
   }
-  drawMeter(16, 160, kScreenW - 32, 32, levels.peak, idleMeter);
+  drawMeter(16, 112, kScreenW - 32, 28, levels.peak, idleMeter);
+  drawIdleMuteVolume(false);
+  drawIdleHeaderIcons(false);
+}
 
-  const bool sdNow = storageReady();
-  if (sdNow != idleSdReady) {
-    idleSdReady = sdNow;
-    d.setFont(&fonts::Font0);
-    d.setTextColor(kDim, kBg);
-    d.fillRect(12, 40, 200, 12, kBg);
-    d.drawString(idleSdReady ? "SD card OK" : "No SD — can't save", 12, 40);
-    markDirty();
+void setIdleVolumeFromX(int x) {
+  int v = ((x - kVolX) * 100) / kVolW;
+  if (v < 0) {
+    v = 0;
+  }
+  if (v > 100) {
+    v = 100;
+  }
+  if (v != idleVolume) {
+    idleVolume = v;
+    applyIdleMonitor();
+  }
+}
+
+void pollIdleControls() {
+  uint16_t tx = 0;
+  uint16_t ty = 0;
+  const bool down = tft.getTouch(&tx, &ty);
+  const int x = static_cast<int>(tx);
+  const int y = static_cast<int>(ty);
+  if (!down) {
+    if (wasDown && idleVolDragging) {
+      idleVolDragging = false;
+      saveIdleAudioPrefs();
+    }
+    wasDown = false;
+    return;
   }
 
-  char status[48];
-  gpsLine(status, sizeof(status));
-  if (std::strcmp(status, idleStatus) != 0) {
-    std::snprintf(idleStatus, sizeof(idleStatus), "%s", status);
-    d.setFont(&fonts::Font0);
-    d.setTextColor(kDim, kBg);
-    d.fillRect(12, 52, kScreenW - 24, 12, kBg);
-    d.drawString(status, 12, 52);
-    markDirty();
+  if (idleVolDragging || (y >= kVolY - 8 && y <= kVolY + kVolH + 8 && x >= kVolX - 8)) {
+    idleVolDragging = true;
+    setIdleVolumeFromX(x);
+    wasDown = true;
+    return;
   }
+
+  if (!wasDown && millis() - lastTapMs > 220) {
+    lastTapMs = millis();
+    if (x >= kScreenW - 40 && y <= 44) {
+      enterSettings();
+    } else if (x >= kMuteX && x < kMuteX + 80 && y >= kMuteY - 4 && y < kMuteY + kMuteBox + 8) {
+      idleMuted = !idleMuted;
+      applyIdleMonitor();
+      saveIdleAudioPrefs();
+    }
+  }
+  wasDown = true;
 }
 
 void onStorageChanged() {
@@ -1347,10 +1544,7 @@ void pollListGesture() {
 
 void onTap(int x, int y) {
   if (screen == Screen::Idle) {
-    if (x >= kScreenW - 48 && y <= 48) {
-      enterSettings();
-    }
-    return;
+    return;  // handled by pollIdleControls()
   }
   if (screen == Screen::Settings) {
     // Files/Images list input is handled by pollListGesture().
@@ -1459,6 +1653,8 @@ void uiBegin() {
 #endif
   );
 
+  loadIdleAudioPrefs();
+
   showSplash();
   delay(2500);
   enterIdle();
@@ -1487,6 +1683,8 @@ void uiLoop() {
 
   if (screen == Screen::View) {
     pollImageViewerGesture();
+  } else if (screen == Screen::Idle) {
+    pollIdleControls();
   } else if (screen == Screen::Settings && (tab == Tab::Files || tab == Tab::Images)) {
     pollListGesture();
   } else {

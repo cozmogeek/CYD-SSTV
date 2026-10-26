@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include <driver/adc.h>
+#include <driver/dac.h>
 #include <driver/i2s.h>
 
 #include <cmath>
@@ -20,6 +21,11 @@ float gRms = 0.f;
 bool gClip = false;
 uint32_t gClipUntil = 0;
 bool gLeftJustified = false;
+
+// Speaker monitor via DAC2 (GPIO 26 → 8002A). Amp gain is hot — keep headroom.
+volatile bool gMonitorEnabled = false;
+volatile int gMonitorVol = 50;  // 0–100
+bool gMonitorArmed = false;
 
 int16_t gScopeMin[2][kScopeColumns];
 int16_t gScopeMax[2][kScopeColumns];
@@ -80,6 +86,28 @@ void audioBegin() {
   const esp_err_t enable = i2s_adc_enable(I2S_NUM_0);
   Serial.printf("I2S ADC GPIO%d rate %d  install=%d mode=%d enable=%d\n", kPinAudio, kAudioSampleRate,
                 static_cast<int>(install), static_cast<int>(mode), static_cast<int>(enable));
+
+  // Onboard speaker amp (SPEAK / P4) is fed from DAC2 on GPIO 26.
+  dac_output_enable(DAC_CHANNEL_2);
+  dac_output_voltage(DAC_CHANNEL_2, 128);
+  Serial.printf("Speaker monitor DAC GPIO%d\n", kPinSpeaker);
+}
+
+void audioSetMonitor(bool enabled, int volumePct) {
+  if (volumePct < 0) {
+    volumePct = 0;
+  }
+  if (volumePct > 100) {
+    volumePct = 100;
+  }
+  portENTER_CRITICAL(&gMux);
+  gMonitorEnabled = enabled;
+  gMonitorVol = volumePct;
+  portEXIT_CRITICAL(&gMux);
+  if (!enabled || volumePct <= 0) {
+    dac_output_voltage(DAC_CHANNEL_2, 128);
+    gMonitorArmed = false;
+  }
 }
 
 void audioTask(void*) {
@@ -151,6 +179,25 @@ void audioTask(void*) {
 
       if (live) {
         decoder.feed(norm);
+      }
+
+      // Rough speaker monitor for antenna aiming (idle screen). Soft scale —
+      // the 8002A gain is aggressive and will clip hard if driven full-scale.
+      const bool mon = gMonitorEnabled;
+      const int vol = gMonitorVol;
+      if (mon && vol > 0) {
+        float s = norm * (static_cast<float>(vol) * (0.45f / 100.f));
+        if (s > 1.f) {
+          s = 1.f;
+        } else if (s < -1.f) {
+          s = -1.f;
+        }
+        const int v = 128 + static_cast<int>(s * 120.f);
+        dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v));
+        gMonitorArmed = true;
+      } else if (gMonitorArmed) {
+        dac_output_voltage(DAC_CHANNEL_2, 128);
+        gMonitorArmed = false;
       }
 
       if ((i & 63) == 0) {

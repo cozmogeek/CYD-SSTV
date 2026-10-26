@@ -15,3 +15,7 @@ void audioTask(void* arg);
 
 AudioLevels audioLevels();
 void audioCopyScope(int16_t* minOut, int16_t* maxOut);
+
+// Live speaker monitor (GPIO 26 / onboard amp). volumePct 0–100.
+// Only feed the DAC while enabled; otherwise holds mid-scale silence.
+void audioSetMonitor(bool enabled, int volumePct);

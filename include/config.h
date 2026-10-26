@@ -22,7 +22,8 @@ static constexpr int kPinSdMiso = 19;
 static constexpr int kPinSdMosi = 23;
 static constexpr int kPinSdCs = 5;
 
-static constexpr int kPinAudio = 35;  // ADC1 channel 7
+static constexpr int kPinAudio = 35;   // ADC1 channel 7 (radio line in)
+static constexpr int kPinSpeaker = 26; // DAC2 → onboard 8002A amp → SPEAK
 
 // Optional ATGM336H / NEO-6M GPS on CYD CN1 (UART — not I2C).
 // CN1 silk: GND | GPIO22 | GPIO27 | 3V3
