@@ -108,11 +108,13 @@ int16_t scopeMax[kScopeColumns];
 
 struct MeterMark {
   int fill = -1;
+  int hold = -1;
 };
 
 MeterMark idleMeter;
 MeterMark audioMeter;
 int idlePct = -1;
+int idleHoldPct = -1;
 bool idleClip = false;
 bool idleSdReady = false;
 int idleGpsDrawn = -1;  // -1 unknown; 0 none / 1 link / 2 fix
@@ -299,7 +301,25 @@ void drawIdleHeaderIcons(bool force) {
   markDirty();
 }
 
-void drawMeter(int x, int y, int w, int h, float level, MeterMark& mark) {
+// Meter colour bands (percent of fill width) — keep labels in sync with these.
+constexpr int kMeterGreenPct = 55;
+constexpr int kMeterYellowPct = 80;
+
+void drawMeterScaleLabels(int meterX, int meterW, int labelY) {
+  auto& d = draw();
+  const int span = meterW - 2;
+  const int x0 = meterX + 1;
+  const int xYellow = x0 + span * kMeterGreenPct / 100;
+  const int xClip = x0 + span * kMeterYellowPct / 100;
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kBg);
+  d.fillRect(meterX, labelY, meterW, 12, kBg);
+  d.drawString("0", x0, labelY);
+  d.drawString("yellow", xYellow, labelY);
+  d.drawString("clip", xClip, labelY);
+}
+
+void drawMeter(int x, int y, int w, int h, float level, float holdLevel, MeterMark& mark) {
   auto& d = draw();
   if (level < 0.f) {
     level = 0.f;
@@ -307,38 +327,72 @@ void drawMeter(int x, int y, int w, int h, float level, MeterMark& mark) {
   if (level > 1.f) {
     level = 1.f;
   }
+  if (holdLevel < 0.f) {
+    holdLevel = 0.f;
+  }
+  if (holdLevel > 1.f) {
+    holdLevel = 1.f;
+  }
   const int span = w - 2;
   int fill = static_cast<int>(level * span);
   if (fill > span) {
     fill = span;
   }
   fill &= ~3;
-  const int greenEnd = span * 55 / 100;
-  const int yellowEnd = span * 80 / 100;
+  int hold = static_cast<int>(holdLevel * span + 0.5f);
+  if (hold > span - 1) {
+    hold = span - 1;
+  }
+  if (hold < 0) {
+    hold = 0;
+  }
+  const int greenEnd = span * kMeterGreenPct / 100;
+  const int yellowEnd = span * kMeterYellowPct / 100;
   constexpr uint16_t track = 0x1082;
   if (mark.fill < 0) {
     d.drawRect(x, y, w, h, kDim);
     d.fillRect(x + 1, y + 1, span, h - 2, track);
     mark.fill = 0;
+    mark.hold = -1;
   }
-  if (fill == mark.fill) {
-    return;
-  }
-  auto paint = [&](int a, int b, uint16_t color) {
-    const int from = a > mark.fill ? a : mark.fill;
-    const int to = b < fill ? b : fill;
-    if (to > from) {
-      d.fillRect(x + 1 + from, y + 1, to - from, h - 2, color);
+
+  auto colorAt = [&](int px) -> uint16_t {
+    if (px < greenEnd) {
+      return kGreen;
     }
+    if (px < yellowEnd) {
+      return kYellow;
+    }
+    return kRed;
   };
-  if (fill > mark.fill) {
-    paint(0, greenEnd, kGreen);
-    paint(greenEnd, yellowEnd, kYellow);
-    paint(yellowEnd, span, kRed);
-  } else {
-    d.fillRect(x + 1 + fill, y + 1, mark.fill - fill, h - 2, track);
+
+  // Erase previous hold tick (restore bar or track under it).
+  if (mark.hold >= 0 && mark.hold != hold) {
+    const uint16_t under = (mark.hold < mark.fill) ? colorAt(mark.hold) : track;
+    d.fillRect(x + 1 + mark.hold, y + 1, 2, h - 2, under);
   }
-  mark.fill = fill;
+
+  if (fill != mark.fill) {
+    auto paint = [&](int a, int b, uint16_t color) {
+      const int from = a > mark.fill ? a : mark.fill;
+      const int to = b < fill ? b : fill;
+      if (to > from) {
+        d.fillRect(x + 1 + from, y + 1, to - from, h - 2, color);
+      }
+    };
+    if (fill > mark.fill) {
+      paint(0, greenEnd, kGreen);
+      paint(greenEnd, yellowEnd, kYellow);
+      paint(yellowEnd, span, kRed);
+    } else {
+      d.fillRect(x + 1 + fill, y + 1, mark.fill - fill, h - 2, track);
+    }
+    mark.fill = fill;
+  }
+
+  // Peak-hold tick (last ~3 s) — always on top.
+  d.fillRect(x + 1 + hold, y + 1, 2, h - 2, kText);
+  mark.hold = hold;
   markDirty();
 }
 
@@ -691,12 +745,13 @@ void drawIdle(bool full) {
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
     d.drawString("AUDIO LEVEL", 12, 50);
-    d.drawString("0", 16, 148);
-    d.drawString("yellow", 90, 148);
-    d.drawString("clip", 180, 148);
+    drawMeterScaleLabels(16, kScreenW - 32, 148);
+    d.setTextColor(kDim, kBg);
     d.drawString("Speaker: aim antenna by ear", 12, kScreenH - 14);
     idleMeter.fill = -1;
+    idleMeter.hold = -1;
     idlePct = -1;
+    idleHoldPct = -1;
     idleClip = false;
     idleMuteDrawn = !idleMuted;
     idleVolDrawn = -1;
@@ -706,6 +761,7 @@ void drawIdle(bool full) {
   }
   const AudioLevels levels = audioLevels();
   int pct = static_cast<int>(levels.peak * 100.f + 0.5f);
+  int holdPct = static_cast<int>(levels.hold * 100.f + 0.5f);
   if (pct < 0) {
     pct = 0;
   }
@@ -713,23 +769,36 @@ void drawIdle(bool full) {
     pct = 150;
   }
   pct &= ~3;
-  if (pct != idlePct || levels.clip != idleClip) {
-    char buf[16];
+  if (holdPct < 0) {
+    holdPct = 0;
+  }
+  if (holdPct > 150) {
+    holdPct = 150;
+  }
+  holdPct &= ~1;
+  if (pct != idlePct || holdPct != idleHoldPct || levels.clip != idleClip) {
+    char buf[24];
     std::snprintf(buf, sizeof(buf), "%d%%", pct);
-    d.fillRect(12, 64, 200, 34, kBg);
+    d.fillRect(12, 64, 250, 34, kBg);
     d.setFont(&fonts::Font4);
     d.setTextColor(levels.clip ? kRed : kText, kBg);
     d.drawString(buf, 12, 64);
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kDim, kBg);
+    char holdBuf[24];
+    std::snprintf(holdBuf, sizeof(holdBuf), "pk %d%%", holdPct);
+    d.drawString(holdBuf, 100, 78);
     if (levels.clip) {
       d.setFont(&fonts::Font2);
       d.setTextColor(kRed, kBg);
-      d.drawString("CLIP", 120, 76);
+      d.drawString("CLIP", 170, 76);
     }
     idlePct = pct;
+    idleHoldPct = holdPct;
     idleClip = levels.clip;
     markDirty();
   }
-  drawMeter(16, 112, kScreenW - 32, 28, levels.peak, idleMeter);
+  drawMeter(16, 112, kScreenW - 32, 28, levels.peak, levels.hold, idleMeter);
   drawIdleMuteVolume(false);
   drawIdleHeaderIcons(false);
 }
@@ -1150,6 +1219,7 @@ void drawAudioTab(bool full) {
   auto& d = draw();
   if (full) {
     audioMeter.fill = -1;
+    audioMeter.hold = -1;
     audioPct = -1;
     audioClip = false;
     waveAt = 0;
@@ -1165,7 +1235,7 @@ void drawAudioTab(bool full) {
     drawWaveform(10, 90, kScreenW - 20, 78);
   }
   const AudioLevels levels = audioLevels();
-  drawMeter(10, 178, kScreenW - 70, 22, levels.peak, audioMeter);
+  drawMeter(10, 178, kScreenW - 70, 22, levels.peak, levels.hold, audioMeter);
   int pct = static_cast<int>(levels.peak * 100.f + 0.5f);
   if (pct > 150) {
     pct = 150;
@@ -1656,7 +1726,16 @@ void uiBegin() {
   loadIdleAudioPrefs();
 
   showSplash();
-  delay(2500);
+  const uint32_t splashAt = millis();
+  // Robot 36 VIS lead-in on the speaker (~0.9 s); skip if muted.
+  if (!idleMuted) {
+    audioPlayRobot36Intro(idleVolume > 0 ? idleVolume : 55);
+  }
+  // Intro is ~2 s; keep the splash up a moment after the audio tails off.
+  const int32_t remain = 3000 - static_cast<int32_t>(millis() - splashAt);
+  if (remain > 0) {
+    delay(static_cast<uint32_t>(remain));
+  }
   enterIdle();
 }
 

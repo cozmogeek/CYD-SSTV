@@ -17,10 +17,18 @@ portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
 
 float gDc = 2048.f;
 float gPeak = 0.f;
+float gHold = 0.f;
 float gRms = 0.f;
 bool gClip = false;
 uint32_t gClipUntil = 0;
 bool gLeftJustified = false;
+
+// Rolling ~3 s peak hold: 30 × 100 ms buckets.
+constexpr int kHoldBuckets = 30;
+float gHoldHist[kHoldBuckets] = {};
+int gHoldHistIdx = 0;
+float gHoldBucket = 0.f;
+uint32_t gHoldBucketAt = 0;
 
 // Speaker monitor via DAC2 (GPIO 26 → 8002A). Amp gain is hot — keep headroom.
 volatile bool gMonitorEnabled = false;
@@ -51,12 +59,38 @@ int sampleToAdc(int16_t raw) {
   return u & 0x0FFF;
 }
 
-void publishLevels(float peak, float rms, bool clip) {
+void publishLevels(float peak, float hold, float rms, bool clip) {
   portENTER_CRITICAL(&gMux);
   gPeak = peak;
+  gHold = hold;
   gRms = rms;
   gClip = clip;
   portEXIT_CRITICAL(&gMux);
+}
+
+float refreshHoldPeak(float mag, uint32_t now) {
+  if (mag > gHoldBucket) {
+    gHoldBucket = mag;
+  }
+  if (gHoldBucketAt == 0) {
+    gHoldBucketAt = now;
+  }
+  if (static_cast<uint32_t>(now - gHoldBucketAt) >= 100u) {
+    gHoldHist[gHoldHistIdx] = gHoldBucket;
+    gHoldHistIdx = (gHoldHistIdx + 1) % kHoldBuckets;
+    gHoldBucket = 0.f;
+    gHoldBucketAt = now;
+    float hold = 0.f;
+    for (int i = 0; i < kHoldBuckets; ++i) {
+      if (gHoldHist[i] > hold) {
+        hold = gHoldHist[i];
+      }
+    }
+    gHold = hold;
+  } else if (mag > gHold) {
+    gHold = mag;
+  }
+  return gHold;
 }
 
 }  // namespace
@@ -123,12 +157,19 @@ void audioTask(void*) {
     const int count = static_cast<int>(bytes / sizeof(int16_t));
     const bool live = pipelineLive();
     SstvDecoder& decoder = pipelineDecoder();
+    const uint32_t nowMs = millis();
 
     for (int i = 0; i < count; ++i) {
       const int adc = sampleToAdc(buf[i]);
       gDc += 0.002f * (static_cast<float>(adc) - gDc);
       const float centered = static_cast<float>(adc) - gDc;
-      const float norm = centered / 1600.f;
+      // Headphone levels are tiny vs 12-bit full-scale; see kAudioNormDivisor.
+      float norm = centered / kAudioNormDivisor;
+      if (norm > 1.5f) {
+        norm = 1.5f;
+      } else if (norm < -1.5f) {
+        norm = -1.5f;
+      }
 
       const float mag = norm >= 0.f ? norm : -norm;
       if (mag > gPeak) {
@@ -144,7 +185,8 @@ void audioTask(void*) {
         gSumN = 0;
       }
 
-      const bool hard = adc < 25 || adc > 4070;
+      // Rail hit or software full-scale — both count as clipping for the UI.
+      const bool hard = adc < 25 || adc > 4070 || mag >= 1.0f;
       if (hard) {
         gClipUntil = millis() + 600;
       }
@@ -181,30 +223,34 @@ void audioTask(void*) {
         decoder.feed(norm);
       }
 
-      // Rough speaker monitor for antenna aiming (idle screen). Soft scale —
-      // the 8002A gain is aggressive and will clip hard if driven full-scale.
+      // Speaker monitor — separate gain from meter/decoder; gate near silence
+      // so ADC noise doesn't crackle through the 8002A.
       const bool mon = gMonitorEnabled;
       const int vol = gMonitorVol;
       if (mon && vol > 0) {
-        float s = norm * (static_cast<float>(vol) * (0.45f / 100.f));
-        if (s > 1.f) {
-          s = 1.f;
-        } else if (s < -1.f) {
-          s = -1.f;
+        if ((i & 1) == 0) {
+          if (mag < 0.03f) {
+            dac_output_voltage(DAC_CHANNEL_2, 128);
+          } else {
+            float s = norm * kAudioMonitorGain * (static_cast<float>(vol) / 100.f);
+            const float a = s >= 0.f ? s : -s;
+            s = s / (1.f + a);  // soft limit
+            const int v = 128 + static_cast<int>(s * 95.f);
+            dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v));
+          }
         }
-        const int v = 128 + static_cast<int>(s * 120.f);
-        dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v));
         gMonitorArmed = true;
       } else if (gMonitorArmed) {
         dac_output_voltage(DAC_CHANNEL_2, 128);
         gMonitorArmed = false;
       }
 
+      const float hold = refreshHoldPeak(mag, nowMs);
       if ((i & 63) == 0) {
-        publishLevels(gPeak, gRms, clipNow);
+        publishLevels(gPeak, hold, gRms, clipNow);
       }
     }
-    publishLevels(gPeak, gRms, static_cast<int32_t>(millis() - gClipUntil) < 0);
+    publishLevels(gPeak, gHold, gRms, static_cast<int32_t>(nowMs - gClipUntil) < 0);
   }
 }
 
@@ -212,6 +258,7 @@ AudioLevels audioLevels() {
   AudioLevels out;
   portENTER_CRITICAL(&gMux);
   out.peak = gPeak;
+  out.hold = gHold;
   out.rms = gRms;
   out.clip = gClip;
   portEXIT_CRITICAL(&gMux);
@@ -222,4 +269,128 @@ void audioCopyScope(int16_t* minOut, int16_t* maxOut) {
   const int idx = gScopePublished;
   std::memcpy(minOut, gScopeMin[idx], sizeof(int16_t) * kScopeColumns);
   std::memcpy(maxOut, gScopeMax[idx], sizeof(int16_t) * kScopeColumns);
+}
+
+namespace {
+
+void dacTone(float hz, float ms, float amp) {
+  constexpr uint32_t kSr = 22050;
+  const uint32_t n = static_cast<uint32_t>(ms * static_cast<float>(kSr) / 1000.f + 0.5f);
+  if (n == 0) {
+    return;
+  }
+  float phase = 0.f;
+  const float step = 6.2831853f * hz / static_cast<float>(kSr);
+  const uint32_t t0 = micros();
+  for (uint32_t i = 0; i < n; ++i) {
+    const float s = sinf(phase) * amp;
+    phase += step;
+    if (phase > 6.2831853f) {
+      phase -= 6.2831853f;
+    }
+    int v = 128 + static_cast<int>(s * 100.f);
+    if (v < 0) {
+      v = 0;
+    } else if (v > 255) {
+      v = 255;
+    }
+    dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v));
+    const uint32_t due = t0 + (i * 1000000UL) / kSr;
+    while (static_cast<int32_t>(micros() - due) < 0) {
+    }
+    if ((i & 255) == 0) {
+      yield();  // feed the watchdog during long splash tones
+    }
+  }
+}
+
+void dacVisBit(bool one, float amp) {
+  // Same polarity as tools/test_decoder: 1→1100 Hz, 0→1300 Hz.
+  dacTone(one ? 1100.f : 1300.f, 30.f, amp);
+}
+
+void dacSweep(float hz0, float hz1, float ms, float amp) {
+  constexpr uint32_t kSr = 22050;
+  const uint32_t n = static_cast<uint32_t>(ms * static_cast<float>(kSr) / 1000.f + 0.5f);
+  if (n == 0) {
+    return;
+  }
+  float phase = 0.f;
+  const uint32_t t0 = micros();
+  for (uint32_t i = 0; i < n; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(n);
+    const float hz = hz0 + (hz1 - hz0) * t;
+    phase += 6.2831853f * hz / static_cast<float>(kSr);
+    if (phase > 6.2831853f) {
+      phase -= 6.2831853f;
+    }
+    const float s = sinf(phase) * amp;
+    int v = 128 + static_cast<int>(s * 100.f);
+    if (v < 0) {
+      v = 0;
+    } else if (v > 255) {
+      v = 255;
+    }
+    dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v));
+    const uint32_t due = t0 + (i * 1000000UL) / kSr;
+    while (static_cast<int32_t>(micros() - due) < 0) {
+    }
+    if ((i & 255) == 0) {
+      yield();
+    }
+  }
+}
+
+// Approximate one Robot 36 colour line (~156 ms): sync + porch + scans.
+void dacRobot36Line(float amp) {
+  dacTone(1200.f, 9.f, amp);
+  dacTone(1500.f, 3.f, amp);
+  dacSweep(1650.f, 2150.f, 44.f, amp);
+  dacTone(1500.f, 6.f, amp);
+  dacSweep(1550.f, 1950.f, 44.f, amp);
+  dacTone(1500.f, 6.f, amp);
+  dacSweep(1550.f, 1850.f, 44.f, amp);
+}
+
+}  // namespace
+
+void audioPlayRobot36Intro(int volumePct) {
+  if (volumePct <= 0) {
+    return;
+  }
+  if (volumePct > 100) {
+    volumePct = 100;
+  }
+  // Soft amp drive — 8002A clips easily.
+  const float amp = static_cast<float>(volumePct) * (0.40f / 100.f);
+
+  dac_output_enable(DAC_CHANNEL_2);
+
+  // Classic SSTV header + Robot 36 VIS (code 8).
+  dacTone(1900.f, 350.f, amp);
+  dacTone(1200.f, 10.f, amp);
+  dacTone(1900.f, 350.f, amp);
+  dacTone(1200.f, 30.f, amp);  // start bit
+
+  constexpr uint8_t kRobot36Vis = 8;
+  int ones = 0;
+  for (int i = 0; i < 7; ++i) {
+    const bool bit = ((kRobot36Vis >> i) & 1) != 0;
+    dacVisBit(bit, amp);
+    ones += bit ? 1 : 0;
+  }
+  dacVisBit((ones & 1) != 0, amp);  // even parity
+  dacTone(1200.f, 30.f, amp);       // stop bit
+
+  // Keep going into a few scan lines so it doesn't die right after VIS.
+  constexpr int kLines = 6;
+  for (int line = 0; line < kLines; ++line) {
+    const float fade = 1.f - 0.12f * static_cast<float>(line);
+    dacRobot36Line(amp * fade);
+  }
+  // Soft tail instead of a hard cut.
+  dacTone(1500.f, 80.f, amp * 0.25f);
+  dacTone(1500.f, 60.f, amp * 0.10f);
+
+  dac_output_voltage(DAC_CHANNEL_2, 128);
 }

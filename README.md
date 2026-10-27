@@ -26,7 +26,13 @@ GPIO 35 is input-only and reads 0–3.3 V. Bias it to mid-rail and AC-couple the
 radio ---- 1uF ----+---- 1k ---- GPIO 35
 ```
 
-Use the headphone jack, start with the volume low, and raise it until the on-screen meter sits in the yellow. The red zone and the CLIP flag mean the ADC is flattening the tone and the picture will tear.
+Use the headphone jack. Firmware is scaled for typical headphone levels through
+that network — raise the radio until the meter sits in the yellow (often well
+below max volume). If it still barely moves, check the bias resistors and the
+1 µF coupling cap; if it pegs/CLIP with the volume low, increase
+`kAudioNormDivisor` / `kAudioMonitorGain` in `include/config.h` if needed.
+Prefer a clean radio setting and the SPEAK slider to listen — don’t crank the
+radio into distortion.
 
 Optional **ATGM336H** (or NEO-6M) GPS plugs into the CYD **CN1** header. That
 port is often described as I2C, but these modules talk **UART NMEA**, not I2C:

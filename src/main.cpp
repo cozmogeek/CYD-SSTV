@@ -26,6 +26,8 @@ void setup() {
   WiFi.mode(WIFI_OFF);
   btStop();
 
+  // Splash plays Robot 36 intro on the DAC alone. Start I2S ADC only after
+  // that — leaving RX DMA unread during the ~2 s tone overflowed and rebooted.
   uiBegin();
 
   pipelineBegin();
@@ -33,7 +35,7 @@ void setup() {
   gpsBegin();
   audioBegin();
 
-  xTaskCreatePinnedToCore(audioTask, "audio", 10240, nullptr, 5, nullptr, 0);
+  xTaskCreatePinnedToCore(audioTask, "audio", 16384, nullptr, 5, nullptr, 0);
   xTaskCreatePinnedToCore(appTask, "app", 24576, nullptr, 2, nullptr, 1);
 
   Serial.printf("Heap %u  audio GPIO %d  GPS RX %d TX %d\n", static_cast<unsigned>(ESP.getFreeHeap()), kPinAudio,

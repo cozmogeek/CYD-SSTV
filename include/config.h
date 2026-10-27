@@ -58,6 +58,13 @@ static constexpr int kScreenH = 240;
 static constexpr int kAudioSampleRate = 22050;
 static constexpr int kAudioDecimate = 1;
 
+// ADC counts from mid-rail → meter/decoder full scale. Too small = noise floor
+// crackles and everything clips early. Too large = meter barely moves.
+static constexpr float kAudioNormDivisor = 200.f;
+
+// SPEAK monitor gain only (not meter/decoder). Soft-clipped; gated when quiet.
+static constexpr float kAudioMonitorGain = 3.5f;
+
 static constexpr int kScopeColumns = 220;
 
 inline float sstvSampleRateHz() {
