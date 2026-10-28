@@ -57,6 +57,12 @@ int gLogRawLast = 0;
 float gLogCenMax = 0.f;
 uint32_t gLogAt = 0;
 
+// Wall-clock feed rate (samples actually passed to the decoder).
+uint32_t gRateCount = 0;
+uint32_t gRateAt = 0;
+float gRateHz = 0.f;
+bool gRateApplied = false;
+
 int sampleToAdc(int16_t raw) {
   uint16_t u = static_cast<uint16_t>(raw);
   if (u > 4095) {
@@ -115,13 +121,12 @@ void audioBegin() {
   cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_ADC_BUILT_IN);
   cfg.sample_rate = kAudioSampleRate;
   cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-  // ONLY_LEFT: one ADC sample per frame. ALL_LEFT duplicates slots and makes
-  // any second clock (or naive dump) sound metallic / unintelligible.
-  cfg.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  // ALL_LEFT + kAudioDecimate=2: built-in ADC emits stereo frames; we keep one.
+  cfg.channel_format = I2S_CHANNEL_FMT_ALL_LEFT;
   cfg.communication_format = I2S_COMM_FORMAT_STAND_MSB;
   cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-  cfg.dma_buf_count = 8;
-  cfg.dma_buf_len = 64;
+  cfg.dma_buf_count = 6;
+  cfg.dma_buf_len = 256;
   cfg.use_apll = false;
   cfg.tx_desc_auto_clear = false;
   cfg.fixed_mclk = 0;
@@ -156,132 +161,157 @@ void audioSetMonitor(bool enabled, int volumePct) {
 }
 
 void audioTask(void*) {
-  // One sample per read so i2s_read itself paces the DAC — no second clock.
-  int16_t raw = 0;
+  static int16_t buf[256];
   const int columnsPerSample = 6;  // ~15 ms per scope column at 22050 Hz
-  int sampleIndex = 0;
 
   for (;;) {
     size_t bytes = 0;
-    const esp_err_t err = i2s_read(I2S_NUM_0, &raw, sizeof(raw), &bytes, pdMS_TO_TICKS(100));
-    if (err != ESP_OK || bytes < sizeof(raw)) {
+    const esp_err_t err = i2s_read(I2S_NUM_0, buf, sizeof(buf), &bytes, pdMS_TO_TICKS(100));
+    if (err != ESP_OK || bytes < sizeof(int16_t)) {
       continue;
     }
-
+    const int count = static_cast<int>(bytes / sizeof(int16_t));
     const bool live = pipelineLive();
     SstvDecoder& decoder = pipelineDecoder();
     const uint32_t nowMs = millis();
 
-    const int adc = sampleToAdc(raw);
-    gDc += 0.002f * (static_cast<float>(adc) - gDc);
-    const float centered = static_cast<float>(adc) - gDc;
-    float norm = centered / kAudioNormDivisor;
-    if (norm > 1.5f) {
-      norm = 1.5f;
-    } else if (norm < -1.5f) {
-      norm = -1.5f;
-    }
+    for (int i = 0; i < count; ++i) {
+      const int adc = sampleToAdc(buf[i]);
+      gDc += 0.002f * (static_cast<float>(adc) - gDc);
+      const float centered = static_cast<float>(adc) - gDc;
+      float norm = centered / kAudioNormDivisor;
+      if (norm > 1.5f) {
+        norm = 1.5f;
+      } else if (norm < -1.5f) {
+        norm = -1.5f;
+      }
 
-    if (adc < gLogRawMin) {
-      gLogRawMin = adc;
-    }
-    if (adc > gLogRawMax) {
-      gLogRawMax = adc;
-    }
-    gLogRawLast = adc;
-    const float ac = centered >= 0.f ? centered : -centered;
-    if (ac > gLogCenMax) {
-      gLogCenMax = ac;
-    }
+      if (adc < gLogRawMin) {
+        gLogRawMin = adc;
+      }
+      if (adc > gLogRawMax) {
+        gLogRawMax = adc;
+      }
+      gLogRawLast = adc;
+      const float ac = centered >= 0.f ? centered : -centered;
+      if (ac > gLogCenMax) {
+        gLogCenMax = ac;
+      }
 
-    const float mag = norm >= 0.f ? norm : -norm;
-    if (mag > gPeak) {
-      gPeak = mag;
-    } else {
-      gPeak *= 0.9996f;
-    }
-    gSumSq += static_cast<double>(norm) * norm;
-    gSumN += 1;
-    if (gSumN >= 1024) {
-      gRms = sqrtf(static_cast<float>(gSumSq / gSumN));
-      gSumSq = 0;
-      gSumN = 0;
-    }
+      const float mag = norm >= 0.f ? norm : -norm;
+      if (mag > gPeak) {
+        gPeak = mag;
+      } else {
+        gPeak *= 0.9996f;
+      }
+      gSumSq += static_cast<double>(norm) * norm;
+      gSumN += 1;
+      if (gSumN >= 1024) {
+        gRms = sqrtf(static_cast<float>(gSumSq / gSumN));
+        gSumSq = 0;
+        gSumN = 0;
+      }
 
-    const bool hard = adc < 25 || adc > 4070 || mag >= 1.0f;
-    if (hard) {
-      gClipUntil = millis() + 600;
-    }
-    const bool clipNow = hard || static_cast<int32_t>(millis() - gClipUntil) < 0;
+      const bool hard = adc < 25 || adc > 4070 || mag >= 1.0f;
+      if (hard) {
+        gClipUntil = millis() + 600;
+      }
+      const bool clipNow = hard || static_cast<int32_t>(millis() - gClipUntil) < 0;
 
-    const int16_t scope =
-        static_cast<int16_t>(centered > 2047.f ? 2047.f : centered < -2048.f ? -2048.f : centered);
-    if (scope < gColMin) {
-      gColMin = scope;
-    }
-    if (scope > gColMax) {
-      gColMax = scope;
-    }
-    gColCount += 1;
-    if (gColCount >= columnsPerSample) {
-      gScopeMin[gScopeFill][gScopeCol] = gColMin;
-      gScopeMax[gScopeFill][gScopeCol] = gColMax;
-      gScopeCol += 1;
-      gColMin = 32767;
-      gColMax = -32768;
-      gColCount = 0;
-      if (gScopeCol >= kScopeColumns) {
-        gScopePublished = gScopeFill;
-        gScopeFill ^= 1;
-        gScopeCol = 0;
+      const int16_t scope =
+          static_cast<int16_t>(centered > 2047.f ? 2047.f : centered < -2048.f ? -2048.f : centered);
+      if (scope < gColMin) {
+        gColMin = scope;
+      }
+      if (scope > gColMax) {
+        gColMax = scope;
+      }
+      gColCount += 1;
+      if (gColCount >= columnsPerSample) {
+        gScopeMin[gScopeFill][gScopeCol] = gColMin;
+        gScopeMax[gScopeFill][gScopeCol] = gColMax;
+        gScopeCol += 1;
+        gColMin = 32767;
+        gColMax = -32768;
+        gColCount = 0;
+        if (gScopeCol >= kScopeColumns) {
+          gScopePublished = gScopeFill;
+          gScopeFill ^= 1;
+          gScopeCol = 0;
+        }
+      }
+
+      if ((++gDecim) < kAudioDecimate) {
+        continue;
+      }
+      gDecim = 0;
+
+      gRateCount += 1;
+      if (live) {
+        decoder.feed(norm);
+      }
+
+      // Rough speaker tap (decode path is authoritative; DAC is not paced).
+      const bool mon = gMonitorEnabled;
+      const int vol = gMonitorVol;
+      if (mon && vol > 0) {
+        float s = norm * kAudioMonitorGain * (static_cast<float>(vol) / 100.f);
+        if (s > 1.f) {
+          s = 1.f;
+        } else if (s < -1.f) {
+          s = -1.f;
+        }
+        int v = 128 + static_cast<int>(s * 100.f);
+        if (v < 0) {
+          v = 0;
+        } else if (v > 255) {
+          v = 255;
+        }
+        dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v));
+        gMonitorArmed = true;
+      } else if (gMonitorArmed) {
+        dac_output_voltage(DAC_CHANNEL_2, 128);
+        gMonitorArmed = false;
+      }
+
+      const float hold = refreshHoldPeak(mag, nowMs);
+      if ((i & 63) == 0) {
+        publishLevels(gPeak, hold, gRms, clipNow);
       }
     }
+    publishLevels(gPeak, gHold, gRms, static_cast<int32_t>(nowMs - gClipUntil) < 0);
 
-    if ((++gDecim) < kAudioDecimate) {
-      continue;
+    if (gRateAt == 0) {
+      gRateAt = nowMs;
     }
-    gDecim = 0;
-
-    if (live) {
-      decoder.feed(norm);
-    }
-
-    // Monitor: write DAC immediately — i2s_read blocked for this sample's period.
-    const bool mon = gMonitorEnabled;
-    const int vol = gMonitorVol;
-    if (mon && vol > 0) {
-      float s = norm * kAudioMonitorGain * (static_cast<float>(vol) / 100.f);
-      if (s > 1.f) {
-        s = 1.f;
-      } else if (s < -1.f) {
-        s = -1.f;
+    const uint32_t rateDt = static_cast<uint32_t>(nowMs - gRateAt);
+    if (rateDt >= 2000u && gRateCount > 0) {
+      gRateHz = 1000.f * static_cast<float>(gRateCount) / static_cast<float>(rateDt);
+      gRateCount = 0;
+      gRateAt = nowMs;
+      // One-shot: teach the decoder the real ADC feed rate. Robot36 shears hard
+      // even at ~1% error, so apply anything beyond 0.2%.
+      if (!gRateApplied && gRateHz > 8000.f && gRateHz < 48000.f) {
+        const float cfg = sstvSampleRateHz();
+        const float err = gRateHz > cfg ? gRateHz / cfg - 1.f : cfg / gRateHz - 1.f;
+        if (err > 0.002f) {
+          Serial.printf("AUD Fs cfg=%.0f meas=%.0f -> applying measured\n", cfg, gRateHz);
+          decoder.setSampleRate(gRateHz);
+          decoder.reset();
+        } else {
+          Serial.printf("AUD Fs cfg=%.0f meas=%.0f (ok)\n", cfg, gRateHz);
+        }
+        gRateApplied = true;
       }
-      int v = 128 + static_cast<int>(s * 100.f);
-      if (v < 0) {
-        v = 0;
-      } else if (v > 255) {
-        v = 255;
-      }
-      dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v));
-      gMonitorArmed = true;
-    } else if (gMonitorArmed) {
-      dac_output_voltage(DAC_CHANNEL_2, 128);
-      gMonitorArmed = false;
-    }
-
-    const float hold = refreshHoldPeak(mag, nowMs);
-    if ((sampleIndex++ & 63) == 0) {
-      publishLevels(gPeak, hold, gRms, clipNow);
     }
 
     if (gLogAt == 0) {
       gLogAt = nowMs;
     }
     if (static_cast<uint32_t>(nowMs - gLogAt) >= 500u) {
-      publishLevels(gPeak, gHold, gRms, static_cast<int32_t>(nowMs - gClipUntil) < 0);
       Serial.printf(
-          "AUD dc=%.0f raw=%d..%d last=%d pkAdc=%.0f peak=%.0f%% hold=%.0f%%%s%s\n", gDc,
-          gLogRawMin, gLogRawMax, gLogRawLast, gLogCenMax, gPeak * 100.f, gHold * 100.f,
+          "AUD dc=%.0f raw=%d..%d last=%d pkAdc=%.0f peak=%.0f%% hold=%.0f%% fs=%.0f%s%s\n", gDc,
+          gLogRawMin, gLogRawMax, gLogRawLast, gLogCenMax, gPeak * 100.f, gHold * 100.f, gRateHz,
           gLeftJustified ? " LJ" : "", gClip ? " CLIP" : "");
       gLogRawMin = 4095;
       gLogRawMax = 0;

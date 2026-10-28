@@ -53,10 +53,15 @@ static constexpr int kScreenH = 240;
 #endif
 
 // I2S ADC / decoder PCM rate. PicoSSTV mode tables use this same Fs.
-// If a known 30 ms VIS bit measures about 15 ms or 60 ms on the serial log,
-// set kAudioDecimate to 2 (the built-in ADC path is a stereo frame on some cores).
+// ESP32 built-in ADC I2S typically emits stereo frames (duplicate L/R) — keep
+// kAudioDecimate=2 so the decoder sees one sample per ADC conversion.
+// Decoder Fs stays at kAudioSampleRate (decimate drops the duplicate, it does
+// not halve wall-clock rate). Fine-trim slant with kAudioRateCal if needed;
+// AUD logs also print measured feed Hz.
 static constexpr int kAudioSampleRate = 22050;
-static constexpr int kAudioDecimate = 1;
+static constexpr int kAudioDecimate = 2;
+// From live AUD fs≈21877: even ~0.8% error shears Robot36 into diagonals.
+static constexpr float kAudioRateCal = 21877.f / 22050.f;
 
 // ADC counts from mid-rail → meter/decoder full scale. Tuned from live AUD log:
 // radio-on pkAdc≈30, idle≈3 — 45 maps that to ~67% with headroom for louder peaks.
@@ -69,5 +74,5 @@ static constexpr float kAudioMonitorGain = 0.8f;
 static constexpr int kScopeColumns = 220;
 
 inline float sstvSampleRateHz() {
-  return static_cast<float>(kAudioSampleRate) / static_cast<float>(kAudioDecimate);
+  return static_cast<float>(kAudioSampleRate) * kAudioRateCal;
 }

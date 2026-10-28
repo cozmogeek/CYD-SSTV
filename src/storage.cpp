@@ -31,6 +31,11 @@ bool endsWithBmp(const char* name) {
   return dot && strcasecmp(dot, ".bmp") == 0;
 }
 
+bool endsWithImage(const char* name) {
+  const char* dot = std::strrchr(name, '.');
+  return dot && (strcasecmp(dot, ".bmp") == 0 || strcasecmp(dot, ".png") == 0);
+}
+
 const char* basenameOf(const char* path) {
   const char* slash = std::strrchr(path, '/');
   return slash ? slash + 1 : path;
@@ -83,11 +88,15 @@ void scanDir(AudioFileInfo* out, int maxFiles, int& count, const char* dir, Name
   folder.close();
 }
 
-void sortByName(AudioFileInfo* out, int count) {
+void sortByName(AudioFileInfo* out, int count, bool descending) {
   for (int i = 1; i < count; ++i) {
     AudioFileInfo key = out[i];
     int j = i;
-    while (j > 0 && strcasecmp(out[j - 1].name, key.name) > 0) {
+    while (j > 0) {
+      const int cmp = strcasecmp(out[j - 1].name, key.name);
+      if (descending ? cmp >= 0 : cmp <= 0) {
+        break;
+      }
       out[j] = out[j - 1];
       j -= 1;
     }
@@ -243,7 +252,7 @@ int listAudioFiles(AudioFileInfo* out, int maxFiles) {
   scanDir(out, maxFiles, count, "/", endsWithAudio);
   scanDir(out, maxFiles, count, "/audio", endsWithAudio);
   scanDir(out, maxFiles, count, "/sstv", endsWithAudio);
-  sortByName(out, count);
+  sortByName(out, count, false);
   return count;
 }
 
@@ -252,8 +261,8 @@ int listImageFiles(AudioFileInfo* out, int maxFiles) {
     return 0;
   }
   int count = 0;
-  scanDir(out, maxFiles, count, "/sstv", endsWithBmp);
-  sortByName(out, count);
+  scanDir(out, maxFiles, count, "/sstv", endsWithImage);
+  sortByName(out, count, true);  // SSTV_0009 / newer timestamps first
   return count;
 }
 

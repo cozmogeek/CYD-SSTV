@@ -20,6 +20,6 @@ bool storagePoll(bool allowMount = true);
 bool makeImagePath(char* out, size_t outLen);
 
 int listAudioFiles(AudioFileInfo* out, int maxFiles);
-// BMPs under /sstv (newest names last after sort).
+// BMP/PNG under /sstv, newest names first (descending).
 int listImageFiles(AudioFileInfo* out, int maxFiles);
 bool deleteStorageFile(const char* path);

@@ -877,14 +877,19 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
       break;
     }
 
-    // Slant: only accept estimates within ±3% of the nominal line length so a
-    // false sync cannot stretch mean_samples_per_line and squash the image.
-    // Timeout: free-run without sync (do not decrement every sample — that
-    // aborted decode early). Only a long gap after a *bad* sync edge counts.
+    // Slant: accept ±3% of one line, or (Robot36) ±3% of two lines — ISS often
+    // only pulses sync every other line (~300 ms). Treat those as good sync so
+    // we don't burn the timeout and can still trim mean_samples_per_line.
     if (sync_found) {
-      const uint32_t lo = (97 * modes[decode_mode].samples_per_line) / (100 * m_scale);
-      const uint32_t hi = (103 * modes[decode_mode].samples_per_line) / (100 * m_scale);
-      if (line_length > lo && line_length < hi) {
+      const uint32_t nominal = modes[decode_mode].samples_per_line / m_scale;
+      const uint32_t lo = (97 * nominal) / 100;
+      const uint32_t hi = (103 * nominal) / 100;
+      const uint32_t lo2 = (97 * 2 * nominal) / 100;
+      const uint32_t hi2 = (103 * 2 * nominal) / 100;
+      const bool good1 = line_length > lo && line_length < hi;
+      const bool good2 =
+          (decode_mode == robot36 || decode_mode == robot72) && line_length > lo2 && line_length < hi2;
+      if (good1 || good2) {
         sync_timeout = m_timeout;
         const uint32_t samples_since_confirmed = sample_number - confirmed_sync_sample;
         const uint16_t num_lines = static_cast<uint16_t>(

@@ -6,6 +6,7 @@
 #include "gps_clock.hpp"
 #include "offline.hpp"
 #include "pipeline.hpp"
+#include "png_export.hpp"
 #include "sstv_decoder.hpp"
 #include "storage.hpp"
 
@@ -32,7 +33,7 @@ constexpr uint16_t kTeal = 0x07BB;   // brand accent
 constexpr uint16_t kGpsBlue = 0x241F;  // link up, no fix yet
 
 enum class Screen : uint8_t { Idle, Decode, Settings, View };
-enum class Tab : uint8_t { Audio, Files, Images };
+enum class Tab : uint8_t { Images, Files, Audio, Options };
 
 LGFX tft;
 BmpWriter bmp;
@@ -42,7 +43,37 @@ OfflineJob offline;
 int gSstvFlip = 0;
 
 Screen screen = Screen::Idle;
-Tab tab = Tab::Audio;
+Tab tab = Tab::Images;
+
+// Folder tabs: Images | Files | Audio | Settings
+constexpr int kTabY = 40;
+constexpr int kTabH = 28;
+constexpr int kTabSeam = kTabY + kTabH;
+constexpr int kTabW = 72;
+constexpr int kTabGap = 4;
+constexpr int kTabX0 = 6;
+constexpr int kTabCount = 4;
+const Tab kTabs[kTabCount] = {Tab::Images, Tab::Files, Tab::Audio, Tab::Options};
+const char* kTabLabels[kTabCount] = {"Images", "Files", "Audio", "Settings"};
+
+int tabIndexOf(Tab t) {
+  for (int i = 0; i < kTabCount; ++i) {
+    if (kTabs[i] == t) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+Tab tabAtX(int x) {
+  for (int i = 0; i < kTabCount; ++i) {
+    const int x0 = kTabX0 + i * (kTabW + kTabGap);
+    if (x >= x0 && x < x0 + kTabW) {
+      return kTabs[i];
+    }
+  }
+  return tab;
+}
 bool idleDrawn = false;
 bool settingsDrawn = false;
 bool wasDown = false;
@@ -56,6 +87,21 @@ int16_t viewStartY = 0;
 int16_t viewLastX = 0;
 int16_t viewLastY = 0;
 uint32_t viewGestureAt = 0;
+bool viewNameVisible = false;
+uint32_t viewNameAt = 0;
+bool viewIsPng = false;
+constexpr int kViewNameH = 22;
+// Snapshot under the filename bar — heap so splash/boot keep more DRAM free.
+uint16_t* viewBottomStrip = nullptr;
+bool viewBottomStripValid = false;
+
+bool ensureViewBottomStrip() {
+  if (viewBottomStrip) {
+    return true;
+  }
+  viewBottomStrip = static_cast<uint16_t*>(malloc(sizeof(uint16_t) * kScreenW * kViewNameH));
+  return viewBottomStrip != nullptr;
+}
 
 // Files / Images list gestures + delete confirm.
 bool listTouching = false;
@@ -66,6 +112,9 @@ int16_t listLastX = 0;
 int16_t listLastY = 0;
 uint32_t listGestureAt = 0;
 bool deleteConfirm = false;
+int listArrowDir = 0;  // -1 up, +1 down while held; 0 idle
+uint32_t listArrowNextAt = 0;
+int listArrowRepeats = 0;
 
 constexpr int kListX = 8;
 constexpr int kListW = 214;
@@ -123,6 +172,7 @@ int idleVolume = 55;  // 0–100; amp is hot, default mid
 bool idleVolDragging = false;
 int idleVolDrawn = -1;
 bool idleMuteDrawn = true;
+bool savePngAlso = false;
 Preferences idlePrefs;
 
 void loadIdleAudioPrefs() {
@@ -131,6 +181,7 @@ void loadIdleAudioPrefs() {
   }
   idleMuted = idlePrefs.getBool("mute", false);
   idleVolume = idlePrefs.getInt("vol", 55);
+  savePngAlso = idlePrefs.getBool("savePng", false);
   idlePrefs.end();
   if (idleVolume < 0) {
     idleVolume = 0;
@@ -146,6 +197,7 @@ void saveIdleAudioPrefs() {
   }
   idlePrefs.putBool("mute", idleMuted);
   idlePrefs.putInt("vol", idleVolume);
+  idlePrefs.putBool("savePng", savePngAlso);
   idlePrefs.end();
 }
 int audioPct = -1;
@@ -465,9 +517,19 @@ void settleImage(bool allowSave) {
     std::snprintf(pathCopy, sizeof(pathCopy), "%s", bmp.path()[0] ? bmp.path() : savedPath);
     bmp.close();
     imageOpen = false;
+    bool pngOk = false;
+    if (savePngAlso) {
+      pngOk = savePngAlongsideBmp(pathCopy);
+    }
     const char* base = std::strrchr(pathCopy, '/');
     base = base ? base + 1 : pathCopy;
-    std::snprintf(toast, sizeof(toast), "Saved %s", base);
+    if (savePngAlso && pngOk) {
+      std::snprintf(toast, sizeof(toast), "Saved %s + PNG", base);
+    } else if (savePngAlso && !pngOk) {
+      std::snprintf(toast, sizeof(toast), "Saved %s (PNG failed)", base);
+    } else {
+      std::snprintf(toast, sizeof(toast), "Saved %s", base);
+    }
     Serial.printf("Saved %s (%d rows)\n", pathCopy, rows);
     return;
   }
@@ -480,7 +542,11 @@ void settleImage(bool allowSave) {
 }
 
 void applyIdleMonitor() {
-  audioSetMonitor(screen == Screen::Idle && !idleMuted, idleVolume);
+  // Live decode keeps the speaker up so the operator can aim the antenna by ear.
+  // Offline file decode and menus stay muted.
+  const bool liveListen =
+      screen == Screen::Idle || (screen == Screen::Decode && !cameFromFile && !offline.running());
+  audioSetMonitor(liveListen && !idleMuted, idleVolume);
 }
 
 void enterIdle() {
@@ -498,6 +564,7 @@ void enterIdle() {
 
 void enterSettings() {
   screen = Screen::Settings;
+  tab = Tab::Images;
   holding = false;
   settleImage(false);
   toastUntil = 0;
@@ -528,10 +595,10 @@ void enterDecode(bool fromFile) {
   // if settleImage(true) already ran on End.
   settleImage(false);
   savedPath[0] = 0;
-  audioSetMonitor(false, 0);
   if (fromFile) {
     pipelineSetLive(false);
   }
+  applyIdleMonitor();
   draw().fillScreen(kBlack);
   settingsDrawn = false;
   idleDrawn = false;
@@ -600,6 +667,7 @@ void blitLine(const PipeEvent& ev) {
     x1 = kScreenW;
   }
   // color565 values are native-endian; SPI needs the byte swap.
+  tft.setSwapBytes(true);
   for (int px = x0; px < x1; ++px) {
     tft.pushImage(px, 0, 1, kScreenH, pix);
   }
@@ -631,6 +699,7 @@ void blitLine(const PipeEvent& ev) {
     pix[x] = rgbTo565(p[0], p[1], p[2]);
   }
   // pushImage honors setSwapBytes (native color565 → SPI byte order).
+  tft.setSwapBytes(true);
   for (int y = y0; y < y1; ++y) {
     tft.pushImage(0, y, kScreenW, 1, pix);
   }
@@ -895,61 +964,68 @@ void rescanImages() {
 
 void drawSettingsChrome() {
   auto& d = draw();
-  // Folder-style tabs: rail + seam line; selected tab opens into the panel.
   constexpr uint16_t kTabRail = kBlack;
   constexpr uint16_t kTabOff = 0x2945;
   constexpr uint16_t kTabLine = kCyan;
-  constexpr int kTabY = 40;
-  constexpr int kTabH = 28;
-  constexpr int kSeam = kTabY + kTabH;  // top edge of content panel
-  constexpr int kTabW = 90;
-  constexpr int kGap = 4;
-  const int xs[3] = {6, 6 + kTabW + kGap, 6 + 2 * (kTabW + kGap)};
-  const char* labels[3] = {"Audio", "Files", "Images"};
-  const Tab tabs[3] = {Tab::Audio, Tab::Files, Tab::Images};
+  const int labelPad[kTabCount] = {10, 16, 16, 4};  // Images/Files/Audio/Settings
 
   d.fillScreen(kPanel);
   d.fillRect(0, 0, kScreenW, 36, kBg);
-  d.fillRect(0, 36, kScreenW, kSeam - 36, kTabRail);
+  d.fillRect(0, 36, kScreenW, kTabSeam - 36, kTabRail);
   d.setFont(&fonts::Font2);
   d.setTextColor(kText, kBg);
-  d.drawString("Settings", 10, 8);
+  d.drawString("Menu", 10, 8);
   d.fillRoundRect(kScreenW - 42, 4, 38, 28, 4, kRed);
   d.setTextColor(kText, kRed);
   d.drawString("X", kScreenW - 30, 8);
 
-  // Seam across the panel top (broken later under the active tab).
-  d.drawFastHLine(0, kSeam, kScreenW, kTabLine);
+  d.drawFastHLine(0, kTabSeam, kScreenW, kTabLine);
 
-  int sel = 0;
-  for (int i = 0; i < 3; ++i) {
-    if (tab == tabs[i]) {
-      sel = i;
-    }
-  }
-
-  // Inactive tabs sit on the rail behind the seam.
-  for (int i = 0; i < 3; ++i) {
+  const int sel = tabIndexOf(tab);
+  for (int i = 0; i < kTabCount; ++i) {
     if (i == sel) {
       continue;
     }
-    d.fillRoundRect(xs[i], kTabY + 4, kTabW, kTabH - 4, 5, kTabOff);
-    d.drawRoundRect(xs[i], kTabY + 4, kTabW, kTabH - 4, 5, 0x39C7);
+    const int x = kTabX0 + i * (kTabW + kTabGap);
+    d.fillRoundRect(x, kTabY + 4, kTabW, kTabH - 4, 5, kTabOff);
+    d.drawRoundRect(x, kTabY + 4, kTabW, kTabH - 4, 5, 0x39C7);
     d.setTextColor(kDim, kTabOff);
-    d.drawString(labels[i], xs[i] + (i == 2 ? 14 : 20), kTabY + 10);
+    d.drawString(kTabLabels[i], x + labelPad[i], kTabY + 10);
   }
 
-  // Active tab: panel-colored, outline continues the seam around it.
-  const int sx = xs[sel];
+  const int sx = kTabX0 + sel * (kTabW + kTabGap);
   d.fillRoundRect(sx, kTabY, kTabW, kTabH + 6, 6, kPanel);
-  d.fillRect(sx, kSeam - 1, kTabW, 8, kPanel);  // merge into panel, erase seam
-  d.drawFastVLine(sx, kTabY + 3, kSeam - (kTabY + 3) + 1, kTabLine);
-  d.drawFastVLine(sx + kTabW - 1, kTabY + 3, kSeam - (kTabY + 3) + 1, kTabLine);
+  d.fillRect(sx, kTabSeam - 1, kTabW, 8, kPanel);
+  d.drawFastVLine(sx, kTabY + 3, kTabSeam - (kTabY + 3) + 1, kTabLine);
+  d.drawFastVLine(sx + kTabW - 1, kTabY + 3, kTabSeam - (kTabY + 3) + 1, kTabLine);
   d.drawFastHLine(sx + 3, kTabY, kTabW - 6, kTabLine);
   d.drawLine(sx, kTabY + 3, sx + 3, kTabY, kTabLine);
   d.drawLine(sx + kTabW - 1, kTabY + 3, sx + kTabW - 4, kTabY, kTabLine);
   d.setTextColor(kText, kPanel);
-  d.drawString(labels[sel], sx + (sel == 2 ? 14 : 20), kTabY + 8);
+  d.drawString(kTabLabels[sel], sx + labelPad[sel], kTabY + 8);
+  markDirty();
+}
+
+void drawOptionsTab(bool full) {
+  if (!full) {
+    return;
+  }
+  auto& d = draw();
+  d.fillRect(0, kListTop - 2, kScreenW, kScreenH - (kListTop - 2), kPanel);
+  constexpr int kBox = 22;
+  constexpr int kBoxX = 16;
+  constexpr int kBoxY = 96;
+  d.drawRoundRect(kBoxX, kBoxY, kBox, kBox, 3, kText);
+  if (savePngAlso) {
+    d.fillRoundRect(kBoxX + 4, kBoxY + 4, kBox - 8, kBox - 8, 2, kCyan);
+  }
+  d.setFont(&fonts::Font2);
+  d.setTextColor(kText, kPanel);
+  d.drawString("Also save PNG", kBoxX + kBox + 12, kBoxY + 2);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kPanel);
+  d.drawString("After each BMP, write a matching .png", kBoxX, kBoxY + 36);
+  d.drawString("in /sstv (same name). Remembers in NVS.", kBoxX, kBoxY + 52);
   markDirty();
 }
 
@@ -958,7 +1034,9 @@ uint16_t rgb888to565(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 // Stream a 24-bit BMP (top-down or bottom-up) scaled to fit the panel.
-bool drawBmpScaled(const char* path) {
+// If captureBottom is set, stash the final bottom kViewNameH rows so the
+// filename overlay can be cleared with a tiny pushImage (no second SD read).
+bool drawBmpScaled(const char* path, bool captureBottom = false) {
   File f = SD.open(path, FILE_READ);
   if (!f) {
     return false;
@@ -1013,6 +1091,14 @@ bool drawBmpScaled(const char* path) {
 
   auto& d = draw();
   d.fillScreen(kBlack);
+  viewBottomStripValid = false;
+  if (captureBottom) {
+    if (!ensureViewBottomStrip()) {
+      captureBottom = false;
+    } else {
+      std::memset(viewBottomStrip, 0, sizeof(uint16_t) * kScreenW * kViewNameH);
+    }
+  }
   static uint8_t rowBuf[2048];
   static uint16_t line565[320];
   tft.setSwapBytes(true);
@@ -1037,9 +1123,23 @@ bool drawBmpScaled(const char* path) {
       const uint8_t r = rowBuf[sx * 3 + 2];
       line565[dx] = rgb888to565(r, g, b);
     }
-    tft.pushImage(ox, oy + dy, dw, 1, line565);
+    const int screenY = oy + dy;
+    tft.pushImage(ox, screenY, dw, 1, line565);
+    if (captureBottom && screenY >= kScreenH - kViewNameH && screenY < kScreenH) {
+      const int row = screenY - (kScreenH - kViewNameH);
+      uint16_t* dst = &viewBottomStrip[row * kScreenW + ox];
+      for (int dx = 0; dx < dw; ++dx) {
+        dst[dx] = line565[dx];
+      }
+    }
   }
-  tft.setSwapBytes(false);
+  if (captureBottom) {
+    viewBottomStripValid = true;
+  }
+  // Must stay true — live SSTV blitLine uses color565 + pushImage. Leaving
+  // false after a gallery view made the next decode look like rainbow static
+  // while the BMP (raw RGB888) was still correct.
+  tft.setSwapBytes(true);
   f.close();
   markDirty();
   return true;
@@ -1055,7 +1155,7 @@ void drawTrashIcon(lgfx::LovyanGFX& d, int cx, int cy) {
   d.fillRect(cx + 2, cy - 4, 2, 10, kRed);
 }
 
-void drawImageViewerChrome() {
+void drawImageViewerButtons() {
   auto& d = draw();
   // Trash (top-left) and close (top-right).
   d.fillRoundRect(4, 4, 32, 24, 4, kRed);
@@ -1064,9 +1164,11 @@ void drawImageViewerChrome() {
   d.setFont(&fonts::Font2);
   d.setTextColor(kText, kRed);
   d.drawString("X", kScreenW - 26, 6);
+}
 
-  // Filename bar along the bottom.
-  d.fillRect(0, kScreenH - 22, kScreenW, 22, kBg);
+void drawImageViewerFilename() {
+  auto& d = draw();
+  d.fillRect(0, kScreenH - kViewNameH, kScreenW, kViewNameH, kBg);
   d.setFont(&fonts::Font0);
   d.setTextColor(kText, kBg);
   char shown[40];
@@ -1085,14 +1187,77 @@ void drawImageViewerChrome() {
     }
   }
   d.drawString(shown, 6, kScreenH - 16);
+}
+
+void drawImageViewerChrome() {
+  drawImageViewerButtons();
+  drawImageViewerFilename();
+  viewNameVisible = true;
+  viewNameAt = millis();
   markDirty();
+}
+
+bool pathIsPng(const char* path) {
+  const char* dot = path ? std::strrchr(path, '.') : nullptr;
+  return dot && strcasecmp(dot, ".png") == 0;
+}
+
+bool drawPngScaled(const char* path) {
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    return false;
+  }
+  auto& d = draw();
+  d.fillScreen(kBlack);
+  tft.setSwapBytes(true);
+  // maxW/maxH keeps aspect; black letterbox from fillScreen.
+  const bool ok = tft.drawPng(&f, 0, 0, kScreenW, kScreenH);
+  f.close();
+  return ok;
+}
+
+void pollImageViewerNameHide() {
+  if (!viewNameVisible || screen != Screen::View) {
+    return;
+  }
+  if (static_cast<int32_t>(millis() - viewNameAt) < 1000) {
+    return;
+  }
+  viewNameVisible = false;
+  // BMP: blit saved strip. PNG: quick full redraw (no strip capture).
+  if (viewBottomStripValid && viewBottomStrip) {
+    tft.setSwapBytes(true);
+    tft.pushImage(0, kScreenH - kViewNameH, kScreenW, kViewNameH, viewBottomStrip);
+    markDirty();
+  } else if (viewIsPng && fileCount > 0 && fileSel >= 0 && fileSel < fileCount) {
+    if (drawPngScaled(files[fileSel].path)) {
+      drawImageViewerButtons();
+      markDirty();
+    }
+  }
 }
 
 bool showSelectedImage() {
   if (fileCount <= 0 || fileSel < 0 || fileSel >= fileCount) {
     return false;
   }
-  if (!drawBmpScaled(files[fileSel].path)) {
+  const char* path = files[fileSel].path;
+  viewIsPng = pathIsPng(path);
+  viewBottomStripValid = false;
+  bool ok = false;
+  if (viewIsPng) {
+    // Prefer the sibling BMP for display — same pixels, reliable decoder.
+    char bmpPath[80];
+    if (pngSiblingBmpPath(bmpPath, sizeof(bmpPath), path) && SD.exists(bmpPath)) {
+      ok = drawBmpScaled(bmpPath, true);
+      viewIsPng = false;  // strip-restore path
+    } else {
+      ok = drawPngScaled(path);
+    }
+  } else {
+    ok = drawBmpScaled(path, true);
+  }
+  if (!ok) {
     return false;
   }
   drawImageViewerChrome();
@@ -1111,6 +1276,9 @@ void deleteViewedImage() {
     return;
   }
   const bool wasLast = (fileSel >= fileCount - 1);
+  if (!pathIsPng(files[fileSel].path)) {
+    deleteCompanionPng(files[fileSel].path);
+  }
   if (!deleteStorageFile(files[fileSel].path)) {
     std::snprintf(fileError, sizeof(fileError), "Delete failed");
     leaveImageView();
@@ -1316,7 +1484,7 @@ void drawListTab(bool images) {
     d.drawString(images ? "No images found" : "No audio files found", 16, 96);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kPanel);
-    d.drawString(images ? "Saved BMPs go in /sstv." : "WAV/MP3/M4A in / or /audio.", 16, 124);
+    d.drawString(images ? "BMP/PNG saves go in /sstv." : "WAV/MP3/M4A in / or /audio.", 16, 124);
     markDirty();
     return;
   }
@@ -1399,6 +1567,10 @@ void drawSettings() {
   }
   if (tab == Tab::Audio) {
     drawAudioTab(fresh);
+  } else if (tab == Tab::Options) {
+    if (fresh) {
+      drawOptionsTab(true);
+    }
   } else if (fresh) {
     drawListTab(tab == Tab::Images);
   }
@@ -1468,6 +1640,9 @@ void confirmDeleteSelected() {
     settingsDrawn = false;
     return;
   }
+  if (!pathIsPng(files[fileSel].path)) {
+    deleteCompanionPng(files[fileSel].path);
+  }
   if (deleteStorageFile(files[fileSel].path)) {
     rescanImages();
     std::snprintf(fileError, sizeof(fileError), "Deleted");
@@ -1483,19 +1658,17 @@ void onListTap(int x, int y) {
     enterIdle();
     return;
   }
-  if (y >= 40 && y <= 72) {
-    Tab next = Tab::Audio;
-    if (x >= 190) {
-      next = Tab::Images;
-    } else if (x >= 98) {
-      next = Tab::Files;
-    }
+  if (y >= kTabY && y <= kTabSeam + 4) {
+    const Tab next = tabAtX(x);
     if (next != tab) {
       tab = next;
       fileError[0] = 0;
       deleteConfirm = false;
       settingsDrawn = false;
     }
+    return;
+  }
+  if (tab != Tab::Files && tab != Tab::Images) {
     return;
   }
   if (fileCount <= 0) {
@@ -1560,6 +1733,55 @@ void onListTap(int x, int y) {
   }
 }
 
+int listArrowHitDir(int x, int y) {
+  if (x < kBtnX - 2 || fileCount <= 0) {
+    return 0;
+  }
+  const int upY = listArrowUpY();
+  const int downY = listArrowDownY();
+  if (y >= upY && y < upY + kListArrowH) {
+    return -1;
+  }
+  if (y >= downY && y < downY + kListArrowH) {
+    return 1;
+  }
+  return 0;
+}
+
+void pollListArrowHold(int x, int y, uint32_t now) {
+  const int dir = listArrowHitDir(x, y);
+  if (dir == 0) {
+    listArrowDir = 0;
+    listArrowRepeats = 0;
+    return;
+  }
+  if (listArrowDir != dir) {
+    listArrowDir = dir;
+    listArrowRepeats = 0;
+    listArrowNextAt = now + 320;  // pause before repeat
+    listMoved = true;             // release must not re-fire onListTap
+    moveListSel(dir);
+    return;
+  }
+  if (static_cast<int32_t>(now - listArrowNextAt) < 0) {
+    return;
+  }
+  // Accelerate: 1 step → then 2 → then 3, interval floors at 45 ms.
+  listArrowRepeats += 1;
+  int step = 1 + listArrowRepeats / 4;
+  if (step > 4) {
+    step = 4;
+  }
+  moveListSel(dir * step);
+  uint32_t gap = 180u;
+  if (listArrowRepeats >= 8) {
+    gap = 45u;
+  } else if (listArrowRepeats >= 3) {
+    gap = 90u;
+  }
+  listArrowNextAt = now + gap;
+}
+
 void pollListGesture() {
   uint16_t tx = 0;
   uint16_t ty = 0;
@@ -1572,11 +1794,17 @@ void pollListGesture() {
       listStartX = static_cast<int16_t>(tx);
       listStartY = static_cast<int16_t>(ty);
       listGestureAt = now;
+      listArrowDir = 0;
+      listArrowRepeats = 0;
     }
     listLastX = static_cast<int16_t>(tx);
     listLastY = static_cast<int16_t>(ty);
     if (std::abs(listLastX - listStartX) > 12 || std::abs(listLastY - listStartY) > 12) {
       listMoved = true;
+    }
+    // Hold on up/down arrows: first step immediately, then accelerate.
+    if (listArrowHitDir(listStartX, listStartY) != 0) {
+      pollListArrowHold(listLastX, listLastY, now);
     }
     wasDown = true;
     return;
@@ -1585,8 +1813,14 @@ void pollListGesture() {
     wasDown = false;
     return;
   }
+  const bool arrowHeld = listArrowDir != 0;
   listTouching = false;
+  listArrowDir = 0;
+  listArrowRepeats = 0;
   wasDown = false;
+  if (arrowHeld) {
+    return;  // already scrolled while held
+  }
   const int dx = static_cast<int>(listLastX) - static_cast<int>(listStartX);
   const int dy = static_cast<int>(listLastY) - static_cast<int>(listStartY);
   constexpr int kSwipe = 28;
@@ -1622,17 +1856,24 @@ void onTap(int x, int y) {
       enterIdle();
       return;
     }
-    if (y >= 40 && y <= 72) {
-      Tab next = Tab::Audio;
-      if (x >= 190) {
-        next = Tab::Images;
-      } else if (x >= 98) {
-        next = Tab::Files;
-      }
+    if (y >= kTabY && y <= kTabSeam + 4) {
+      const Tab next = tabAtX(x);
       if (next != tab) {
         tab = next;
         fileError[0] = 0;
         deleteConfirm = false;
+        settingsDrawn = false;
+      }
+      return;
+    }
+    if (tab == Tab::Options) {
+      constexpr int kBox = 22;
+      constexpr int kBoxX = 16;
+      constexpr int kBoxY = 96;
+      // Checkbox or label row toggles the option.
+      if (y >= kBoxY - 4 && y <= kBoxY + kBox + 8 && x >= kBoxX && x < kScreenW - 16) {
+        savePngAlso = !savePngAlso;
+        saveIdleAudioPrefs();
         settingsDrawn = false;
       }
       return;
@@ -1762,6 +2003,7 @@ void uiLoop() {
 
   if (screen == Screen::View) {
     pollImageViewerGesture();
+    pollImageViewerNameHide();
   } else if (screen == Screen::Idle) {
     pollIdleControls();
   } else if (screen == Screen::Settings && (tab == Tab::Files || tab == Tab::Images)) {

@@ -151,9 +151,8 @@ void SstvDecoder::feed(float pcm) {
   eng_->current = static_cast<int16_t>(clamped * 16000.f);
 
   bool inProgress = progress_;
-  // Slant correction off for now — bad IIR updates were shrinking images to a
-  // strip. Mode detect + free-run line timing only.
-  const bool finished = eng_->decode_image_non_blocking(40, false, inProgress);
+  // Slant on: updates are gated to ±3% (and R36 2-line sync). Needs accurate Fs.
+  const bool finished = eng_->decode_image_non_blocking(40, true, inProgress);
   progress_ = inProgress;
 
   if (finished && picture_) {
