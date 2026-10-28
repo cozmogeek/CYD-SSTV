@@ -67,9 +67,17 @@ static constexpr float kAudioRateCal = 21877.f / 22050.f;
 // radio-on pkAdc≈30, idle≈3 — 45 maps that to ~67% with headroom for louder peaks.
 static constexpr float kAudioNormDivisor = 45.f;
 
-// SPEAK monitor gain only (not meter/decoder). Soft-clipped; gated when quiet.
-// Scaled down vs divisor so absolute DAC drive stays similar to the /200 era.
-static constexpr float kAudioMonitorGain = 0.8f;
+// SPEAK monitor only (not meter/decoder). Bandpass + light AGC + soft limit.
+// Live radio is often tiny at the ADC (AUD pkAdc≈4–30); a fixed gate/scale
+// muted it. AGC lifts weak signal; gate only kills near-zero hiss.
+static constexpr float kAudioMonitorAgcTarget = 14.f;  // aim |sample| env here
+static constexpr float kAudioMonitorAgcFloor = 1.2f;   // don't boost pure idle
+static constexpr float kAudioMonitorAgcMax = 10.f;     // cap boost
+static constexpr float kAudioMonitorDrive = 1.2f;
+static constexpr float kAudioMonitorDacSwing = 90.f;
+// Gate on filtered envelope (ADC counts). Must sit under real radio pkAdc.
+static constexpr float kAudioMonitorGateOpen = 1.5f;
+static constexpr float kAudioMonitorGateClose = 0.7f;
 
 static constexpr int kScopeColumns = 220;
 

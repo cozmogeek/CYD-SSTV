@@ -36,6 +36,12 @@ uint32_t gHoldBucketAt = 0;
 volatile bool gMonitorEnabled = false;
 volatile int gMonitorVol = 50;  // 0–100
 bool gMonitorArmed = false;
+// Monitor-only DSP (decoder still uses raw `norm`).
+float gMonHpfX = 0.f;
+float gMonHpfY = 0.f;
+float gMonLpf = 0.f;
+float gMonEnv = 0.f;
+float gMonGate = 0.f;  // 0..1 smooth open amount
 
 int16_t gScopeMin[2][kScopeColumns];
 int16_t gScopeMax[2][kScopeColumns];
@@ -157,6 +163,8 @@ void audioSetMonitor(bool enabled, int volumePct) {
   if (!enabled || volumePct <= 0) {
     dac_output_voltage(DAC_CHANNEL_2, 128);
     gMonitorArmed = false;
+    gMonGate = 0.f;
+    gMonEnv = 0.f;
   }
 }
 
@@ -251,27 +259,56 @@ void audioTask(void*) {
         decoder.feed(norm);
       }
 
-      // Rough speaker tap (decode path is authoritative; DAC is not paced).
+      // Speaker tap: bandpass + AGC + soft gate/limit (decoder uses `norm`).
       const bool mon = gMonitorEnabled;
       const int vol = gMonitorVol;
       if (mon && vol > 0) {
-        float s = norm * kAudioMonitorGain * (static_cast<float>(vol) / 100.f);
-        if (s > 1.f) {
-          s = 1.f;
-        } else if (s < -1.f) {
-          s = -1.f;
+        // ~180 Hz HPF + ~3.2 kHz LPF @ ~22 kHz (SSTV/voice band).
+        constexpr float kHpfA = 0.950f;
+        constexpr float kLpfA = 0.58f;
+        const float hpf = kHpfA * (gMonHpfY + centered - gMonHpfX);
+        gMonHpfX = centered;
+        gMonHpfY = hpf;
+        gMonLpf += kLpfA * (hpf - gMonLpf);
+
+        const float mag = gMonLpf >= 0.f ? gMonLpf : -gMonLpf;
+        if (mag > gMonEnv) {
+          gMonEnv += 0.25f * (mag - gMonEnv);
+        } else {
+          gMonEnv += 0.015f * (mag - gMonEnv);
         }
-        int v = 128 + static_cast<int>(s * 100.f);
-        if (v < 0) {
-          v = 0;
-        } else if (v > 255) {
-          v = 255;
+        const bool wantOpen =
+            gMonGate > 0.5f ? (gMonEnv > kAudioMonitorGateClose)
+                            : (gMonEnv >= kAudioMonitorGateOpen);
+        gMonGate += 0.12f * ((wantOpen ? 1.f : 0.f) - gMonGate);
+
+        float agcIn = gMonEnv;
+        if (agcIn < kAudioMonitorAgcFloor) {
+          agcIn = kAudioMonitorAgcFloor;
+        }
+        float agc = kAudioMonitorAgcTarget / agcIn;
+        if (agc > kAudioMonitorAgcMax) {
+          agc = kAudioMonitorAgcMax;
+        } else if (agc < 0.35f) {
+          agc = 0.35f;
+        }
+
+        float s = (gMonLpf / kAudioMonitorAgcTarget) * agc * kAudioMonitorDrive * gMonGate *
+                  (static_cast<float>(vol) / 100.f);
+        s = tanhf(s);
+        int v = 128 + static_cast<int>(s * kAudioMonitorDacSwing + (s >= 0.f ? 0.5f : -0.5f));
+        if (v < 1) {
+          v = 1;
+        } else if (v > 254) {
+          v = 254;
         }
         dac_output_voltage(DAC_CHANNEL_2, static_cast<uint8_t>(v));
         gMonitorArmed = true;
       } else if (gMonitorArmed) {
         dac_output_voltage(DAC_CHANNEL_2, 128);
         gMonitorArmed = false;
+        gMonGate = 0.f;
+        gMonEnv = 0.f;
       }
 
       const float hold = refreshHoldPeak(mag, nowMs);

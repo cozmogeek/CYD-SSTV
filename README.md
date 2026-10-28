@@ -30,7 +30,7 @@ Use the headphone jack. Firmware is scaled for typical headphone levels through
 that network — raise the radio until the meter sits in the yellow (often well
 below max volume). If it still barely moves, check the bias resistors and the
 1 µF coupling cap; if it pegs/CLIP with the volume low, increase
-`kAudioNormDivisor` / `kAudioMonitorGain` in `include/config.h` if needed.
+`kAudioNormDivisor` / monitor AGC knobs in `include/config.h` if needed.
 Prefer a clean radio setting and the SPEAK slider to listen — don’t crank the
 radio into distortion.
 
