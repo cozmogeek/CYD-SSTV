@@ -1,0 +1,10 @@
+PicoSSTV decoder sources (sstv_decoder, cordic, half_band_filter2)
+Copyright (c) Jonathan P Dawson
+https://github.com/dawsonjon/PicoSSTV
+License: MIT
+
+Local patches:
+- Frequency conversion uses configured sample rate (was hardcoded 15000 Hz)
+- soft_reset() and non-static noise/smoothed-frequency state for streaming reuse
+- Slightly wider (±2%) line-length match; fixed sync-timeout else branch
+- Host feeds at ADC rate; wrapper resamples to 15 kHz for the core

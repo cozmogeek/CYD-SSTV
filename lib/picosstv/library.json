@@ -1,0 +1,10 @@
+{
+  "name": "picosstv",
+  "version": "1.0.0",
+  "description": "Vendored PicoSSTV decoder core (dawsonjon/PicoSSTV), MIT",
+  "keywords": "sstv",
+  "authors": [{ "name": "Jonathan P Dawson" }],
+  "license": "MIT",
+  "frameworks": "arduino",
+  "platforms": "*"
+}
