@@ -1,6 +1,6 @@
 #include "png_export.hpp"
 
-#include <SD.h>
+#include "sstv_fs.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -89,7 +89,7 @@ bool savePngAlongsideBmp(const char* bmpPath) {
     return false;
   }
 
-  File in = SD.open(bmpPath, FILE_READ);
+  File in = sstvFs().open(bmpPath, FILE_READ);
   if (!in) {
     return false;
   }
@@ -125,10 +125,10 @@ bool savePngAlongsideBmp(const char* bmpPath) {
     return false;
   }
 
-  if (SD.exists(pngPath)) {
-    SD.remove(pngPath);
+  if (sstvFs().exists(pngPath)) {
+    sstvFs().remove(pngPath);
   }
-  gOut = SD.open(pngPath, FILE_WRITE);
+  gOut = sstvFs().open(pngPath, FILE_WRITE);
   if (!gOut) {
     in.close();
     return false;
@@ -179,7 +179,7 @@ bool savePngAlongsideBmp(const char* bmpPath) {
         in.read(rowBgr, stride) != static_cast<int>(stride)) {
       gOut.close();
       in.close();
-      SD.remove(pngPath);
+      sstvFs().remove(pngPath);
       return false;
     }
     rowFilt[0] = 0;
@@ -220,8 +220,8 @@ void deleteCompanionPng(const char* bmpPath) {
   if (!bmpToPngPath(pngPath, sizeof(pngPath), bmpPath)) {
     return;
   }
-  if (SD.exists(pngPath)) {
-    SD.remove(pngPath);
+  if (sstvFs().exists(pngPath)) {
+    sstvFs().remove(pngPath);
   }
 }
 

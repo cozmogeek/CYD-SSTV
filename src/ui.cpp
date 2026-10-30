@@ -1,6 +1,9 @@
-#include "lgfx_cyd.hpp"
+#include "lgfx_board.hpp"
 
 #include "audio_in.hpp"
+#if defined(BOARD_HASYOND35)
+#include "board_touch.hpp"
+#endif
 #include "bmp_writer.hpp"
 #include "config.h"
 #include "gps_clock.hpp"
@@ -12,7 +15,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
-#include <SD.h>
+#include "sstv_fs.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -36,6 +39,14 @@ enum class Screen : uint8_t { Idle, Decode, Settings, View };
 enum class Tab : uint8_t { Images, Files, Audio, Options };
 
 LGFX tft;
+#if defined(BOARD_HASYOND35)
+// ST77922 ignores MADCTL MV — landscape UI lives here and is soft-rotated.
+lgfx::LGFX_Sprite gCanvas(&tft);
+bool gCanvasOk = false;
+bool gPresentDirty = true;
+bool gPresentBusy = false;
+int gPresentPy = 0;
+#endif
 BmpWriter bmp;
 OfflineJob offline;
 
@@ -78,6 +89,9 @@ bool idleDrawn = false;
 bool settingsDrawn = false;
 bool wasDown = false;
 uint32_t lastTapMs = 0;
+// Ignore the finger that caused a screen change until it lifts (gear→menu).
+bool suppressTouchUntilUp = false;
+uint32_t suppressTouchAt = 0;
 
 // Fullscreen BMP viewer (Images tab).
 bool viewTouching = false;
@@ -172,6 +186,8 @@ int idleVolume = 55;  // 0–100; amp is hot, default mid
 bool idleVolDragging = false;
 int idleVolDrawn = -1;
 bool idleMuteDrawn = true;
+AudioInput idleInput = AudioInput::Mic;  // Hosyond default; CYD forces Line
+bool idleInputDrawnMic = true;
 bool savePngAlso = false;
 Preferences idlePrefs;
 
@@ -182,6 +198,7 @@ void loadIdleAudioPrefs() {
   idleMuted = idlePrefs.getBool("mute", false);
   idleVolume = idlePrefs.getInt("vol", 55);
   savePngAlso = idlePrefs.getBool("savePng", false);
+  const int in = idlePrefs.getInt("input", audioInputHasMic() ? 0 : 1);
   idlePrefs.end();
   if (idleVolume < 0) {
     idleVolume = 0;
@@ -189,6 +206,12 @@ void loadIdleAudioPrefs() {
   if (idleVolume > 100) {
     idleVolume = 100;
   }
+  if (audioInputHasMic()) {
+    idleInput = (in == 1) ? AudioInput::Line : AudioInput::Mic;
+  } else {
+    idleInput = AudioInput::Line;
+  }
+  audioSetInput(idleInput);
 }
 
 void saveIdleAudioPrefs() {
@@ -198,15 +221,151 @@ void saveIdleAudioPrefs() {
   idlePrefs.putBool("mute", idleMuted);
   idlePrefs.putInt("vol", idleVolume);
   idlePrefs.putBool("savePng", savePngAlso);
+  idlePrefs.putInt("input", idleInput == AudioInput::Line ? 1 : 0);
   idlePrefs.end();
 }
 int audioPct = -1;
 bool audioClip = false;
 uint32_t waveAt = 0;
 
-lgfx::LovyanGFX& draw() { return tft; }
-void markDirty() {}
-void present(bool = false) {}
+lgfx::LovyanGFX& draw() {
+#if defined(BOARD_HASYOND35)
+  return gCanvasOk ? static_cast<lgfx::LovyanGFX&>(gCanvas) : static_cast<lgfx::LovyanGFX&>(tft);
+#else
+  return tft;
+#endif
+}
+void markDirty() {
+#if defined(BOARD_HASYOND35)
+  gPresentDirty = true;
+#endif
+}
+void present(bool force = false) {
+#if defined(BOARD_HASYOND35)
+  if (!gCanvasOk) {
+    return;
+  }
+  static uint32_t lastMs = 0;
+  const uint32_t now = millis();
+
+  // Never restart a mid-frame pass when markDirty() fires (idle meter used to
+  // reset py→0 every tick → only the left sliver updated, splash stuck).
+  // Finish the current pass, then start another if still dirty.
+  if (!gPresentBusy) {
+    if (!(force || gPresentDirty)) {
+      return;
+    }
+    const uint32_t minGap = (screen == Screen::Decode) ? 120u : 40u;
+    if (!force && static_cast<uint32_t>(now - lastMs) < minGap) {
+      return;
+    }
+    gPresentDirty = false;
+    gPresentBusy = true;
+    gPresentPy = 0;
+    lastMs = now;
+  }
+
+  auto* src = static_cast<uint16_t*>(gCanvas.getBuffer());
+  if (!src) {
+    gPresentBusy = false;
+    return;
+  }
+
+  // force: finish the whole frame (splash / first paint). Else one strip.
+  constexpr int kStrip = 60;
+  const int budget = force ? 480 : kStrip;
+  // Ping-pong — pushImage may DMA from this buffer; overwriting one line
+  // while the bus still reads it produced rainbow static over real shapes.
+  static uint16_t lineA[320];
+  static uint16_t lineB[320];
+  static bool useA = true;
+  const int pyEnd = gPresentPy + budget > 480 ? 480 : gPresentPy + budget;
+  tft.setSwapBytes(false);
+  tft.startWrite();
+  if (kPanelSoftRotateDeg == 90.f) {
+    for (int py = gPresentPy; py < pyEnd; ++py) {
+      uint16_t* line = useA ? lineA : lineB;
+      useA = !useA;
+      for (int px = 0; px < 320; ++px) {
+        line[px] = src[(319 - px) * kScreenW + py];
+      }
+      tft.waitDMA();
+      tft.pushImage(0, py, 320, 1, line);
+      if (force && (py & 31) == 31) {
+        tft.waitDMA();
+        tft.endWrite();
+        yield();
+        tft.startWrite();
+      }
+    }
+  } else {
+    for (int py = gPresentPy; py < pyEnd; ++py) {
+      uint16_t* line = useA ? lineA : lineB;
+      useA = !useA;
+      for (int px = 0; px < 320; ++px) {
+        line[px] = src[px * kScreenW + (479 - py)];
+      }
+      tft.waitDMA();
+      tft.pushImage(0, py, 320, 1, line);
+      if (force && (py & 31) == 31) {
+        tft.waitDMA();
+        tft.endWrite();
+        yield();
+        tft.startWrite();
+      }
+    }
+  }
+  tft.waitDMA();
+  tft.endWrite();
+  gPresentPy = pyEnd;
+  if (gPresentPy >= 480) {
+    gPresentBusy = false;
+    gPresentPy = 0;
+  }
+#else
+  (void)force;
+#endif
+}
+
+#if defined(BOARD_HASYOND35)
+constexpr bool kSwapBytes = false;
+#else
+constexpr bool kSwapBytes = true;
+#endif
+void applySwapBytes() {
+  tft.setSwapBytes(kSwapBytes);
+#if defined(BOARD_HASYOND35)
+  if (gCanvasOk) {
+    gCanvas.setSwapBytes(kSwapBytes);
+  }
+#endif
+}
+
+// Native RGB565 for pushImage. On Hosyond the sprite stores swap565; we pass
+// native pixels with setSwapBytes(true) so LGFX converts the same way fillRect
+// does. Hand-rolled byte-swap + memcpy produced purple/green SSTV while UI
+// chrome (fillRect) looked fine.
+inline uint16_t packCanvas565(uint8_t r, uint8_t g, uint8_t b) {
+  return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+#if defined(BOARD_HASYOND35)
+void canvasPushRgb565Line(int y, const uint16_t* native565, int count) {
+  if (!gCanvasOk || !native565 || count <= 0) {
+    return;
+  }
+  if (y < 0 || y >= kScreenH) {
+    return;
+  }
+  if (count > kScreenW) {
+    count = kScreenW;
+  }
+  // Source is native RGB565; sprite framebuffer is swap565.
+  gCanvas.setSwapBytes(true);
+  gCanvas.pushImage(0, y, count, 1, native565);
+  gCanvas.setSwapBytes(false);
+}
+#endif
 
 void enterIdle();
 void enterSettings();
@@ -234,15 +393,66 @@ void handleSerialChar(char c) {
 }
 
 void ledSet(bool r, bool g, bool b) {
+#if defined(BOARD_HASYOND35)
+  // WS2812 status later; keep compile/link clean for now.
+  (void)r;
+  (void)g;
+  (void)b;
+#else
   digitalWrite(kPinLedR, r ? LOW : HIGH);
   digitalWrite(kPinLedG, g ? LOW : HIGH);
   digitalWrite(kPinLedB, b ? LOW : HIGH);
+#endif
+}
+
+bool readTouch(uint16_t& x, uint16_t& y) {
+#if defined(BOARD_HASYOND35)
+  int16_t tx = 0;
+  int16_t ty = 0;
+  if (!boardTouchRead(tx, ty)) {
+    return false;
+  }
+  x = static_cast<uint16_t>(tx);
+  y = static_cast<uint16_t>(ty);
+  return true;
+#else
+  return tft.getTouch(&x, &y);
+#endif
+}
+
+void armTouchSuppress() {
+  // Only when a finger is actually down (gear tap). Boot enterIdle must NOT
+  // arm this — that left suppress stuck if the controller reported a ghost.
+  if (wasDown) {
+    suppressTouchUntilUp = true;
+    suppressTouchAt = millis();
+  } else {
+    suppressTouchUntilUp = false;
+  }
+}
+
+bool touchSuppressed(bool down) {
+  if (!suppressTouchUntilUp) {
+    return false;
+  }
+  // Hard timeout — never lock out the panel permanently.
+  if (!down || static_cast<uint32_t>(millis() - suppressTouchAt) > 400u) {
+    suppressTouchUntilUp = false;
+    wasDown = down;
+    listTouching = false;
+    idleVolDragging = false;
+    return false;
+  }
+  return true;
 }
 
 bool takeTap(int& x, int& y) {
   uint16_t tx = 0;
   uint16_t ty = 0;
-  const bool down = tft.getTouch(&tx, &ty);
+  const bool down = readTouch(tx, ty);
+  if (touchSuppressed(down)) {
+    return false;
+  }
   bool tap = false;
   if (down && !wasDown && millis() - lastTapMs > 220) {
     x = static_cast<int>(tx);
@@ -505,13 +715,16 @@ void gpsLine(char* out, size_t n) {
   }
 }
 
-// Save only when at least one image row was written; otherwise delete.
+// Save when we have a useful fraction of the frame; a few slanted lines from
+// a false End are not worth keeping.
 void settleImage(bool allowSave) {
   if (!bmp.isOpen() && !imageOpen) {
     imageOpen = false;
     return;
   }
   const int rows = bmp.rows();
+  const int expect = bmp.height();
+  // Keep partials — operators want whatever came down. Only skip empty files.
   if (allowSave && rows > 0) {
     char pathCopy[80];
     std::snprintf(pathCopy, sizeof(pathCopy), "%s", bmp.path()[0] ? bmp.path() : savedPath);
@@ -530,7 +743,7 @@ void settleImage(bool allowSave) {
     } else {
       std::snprintf(toast, sizeof(toast), "Saved %s", base);
     }
-    Serial.printf("Saved %s (%d rows)\n", pathCopy, rows);
+    Serial.printf("Saved %s (%d/%d rows)\n", pathCopy, rows, expect);
     return;
   }
   bmp.abort();
@@ -543,10 +756,11 @@ void settleImage(bool allowSave) {
 
 void applyIdleMonitor() {
   // Live decode keeps the speaker up so the operator can aim the antenna by ear.
-  // Offline file decode and menus stay muted.
+  // Offline file decode and menus stay muted. Mic mode never monitors (feedback).
   const bool liveListen =
       screen == Screen::Idle || (screen == Screen::Decode && !cameFromFile && !offline.running());
-  audioSetMonitor(liveListen && !idleMuted, idleVolume);
+  const bool lineIn = audioGetInput() == AudioInput::Line;
+  audioSetMonitor(liveListen && lineIn && !idleMuted, idleVolume);
 }
 
 void enterIdle() {
@@ -556,6 +770,9 @@ void enterIdle() {
   idleDrawn = false;
   settingsDrawn = false;
   idleVolDragging = false;
+  listTouching = false;
+  listMoved = false;
+  armTouchSuppress();
   pipelineDecoder().reset();
   pipelineSetLive(true);
   applyIdleMonitor();
@@ -574,6 +791,8 @@ void enterSettings() {
   deleteConfirm = false;
   listTouching = false;
   listMoved = false;
+  listArrowDir = 0;
+  armTouchSuppress();
   audioSetMonitor(false, 0);
   // Live mic must not keep painting decode lines over the file menu.
   pipelineSetLive(false);
@@ -620,7 +839,7 @@ void drawStop() {
 
 uint16_t rgbTo565(uint8_t r, uint8_t g, uint8_t b) {
   // Same path fillRect uses, so SSTV matches UI colors on ST7789.
-  return tft.color565(r, g, b);
+  return draw().color565(r, g, b);
 }
 
 void blitLine(const PipeEvent& ev) {
@@ -634,7 +853,7 @@ void blitLine(const PipeEvent& ev) {
   static bool useA = true;
   uint16_t* pix = useA ? bufA : bufB;
   useA = !useA;
-  tft.waitDMA();
+  draw().waitDMA();
 
 #if defined(CYD_PANEL_ILI9341)
   // Portrait panel 240x320: each image row → one full-height column (sideways).
@@ -667,12 +886,13 @@ void blitLine(const PipeEvent& ev) {
     x1 = kScreenW;
   }
   // color565 values are native-endian; SPI needs the byte swap.
-  tft.setSwapBytes(true);
+  applySwapBytes();
+  auto& d = draw();
   for (int px = x0; px < x1; ++px) {
-    tft.pushImage(px, 0, 1, kScreenH, pix);
+    d.pushImage(px, 0, 1, kScreenH, pix);
   }
 #else
-  // Landscape 320x240: normal horizontal scanlines.
+  // Landscape: normal horizontal scanlines (CYD 320x240 or Hosyond canvas 480x320).
   int y0 = static_cast<int>(static_cast<int32_t>(ev.y) * kScreenH / ev.height);
   int y1 = static_cast<int>(static_cast<int32_t>(ev.y + 1) * kScreenH / ev.height);
   if (y0 < 0) {
@@ -696,13 +916,19 @@ void blitLine(const PipeEvent& ev) {
       sx = ev.width - 1 - sx;
     }
     const uint8_t* p = ev.rgb + sx * 3;
-    pix[x] = rgbTo565(p[0], p[1], p[2]);
+    pix[x] = packCanvas565(p[0], p[1], p[2]);
   }
-  // pushImage honors setSwapBytes (native color565 → SPI byte order).
-  tft.setSwapBytes(true);
+#if defined(BOARD_HASYOND35)
   for (int y = y0; y < y1; ++y) {
-    tft.pushImage(0, y, kScreenW, 1, pix);
+    canvasPushRgb565Line(y, pix, kScreenW);
   }
+#else
+  applySwapBytes();
+  auto& d = draw();
+  for (int y = y0; y < y1; ++y) {
+    d.pushImage(0, y, kScreenW, 1, pix);
+  }
+#endif
 #endif
 }
 
@@ -737,7 +963,12 @@ void handleEvent(const PipeEvent& ev) {
     }
     blitLine(ev);
     emitted += 1;
-    drawStop();
+    // Avoid redrawing STOP every line — it forced a soft-rotate present storm.
+    if ((emitted & 7) == 1) {
+      drawStop();
+    } else {
+      markDirty();
+    }
     return;
   }
   if (ev.kind == PipeKind::End) {
@@ -765,17 +996,51 @@ constexpr int kVolX = 100;
 constexpr int kVolY = 198;
 constexpr int kVolW = kScreenW - kVolX - 16;
 constexpr int kVolH = 22;
+// Mic / Line lightswitch (Hosyond). Sits above the mute row.
+constexpr int kInSwX = 12;
+constexpr int kInSwY = 168;
+constexpr int kInSwW = 56;
+constexpr int kInSwH = 22;
+constexpr int kInSwKnob = 18;
+
+void drawIdleInputSwitch(bool force) {
+  if (!audioInputHasMic()) {
+    return;
+  }
+  const bool mic = idleInput == AudioInput::Mic;
+  if (!force && idleInputDrawnMic == mic) {
+    return;
+  }
+  auto& d = draw();
+  d.fillRect(kInSwX, kInSwY - 2, 140, kInSwH + 6, kBg);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kBg);
+  d.drawString("Mic", kInSwX, kInSwY - 12);
+  d.drawString("Line", kInSwX + kInSwW + 8, kInSwY - 12);
+  // Track
+  d.fillRoundRect(kInSwX, kInSwY, kInSwW, kInSwH, kInSwH / 2, mic ? kTeal : kCyan);
+  d.drawRoundRect(kInSwX, kInSwY, kInSwW, kInSwH, kInSwH / 2, kText);
+  // Knob: left = Mic, right = Line
+  const int knobX = mic ? (kInSwX + 2) : (kInSwX + kInSwW - kInSwKnob - 2);
+  d.fillRoundRect(knobX, kInSwY + 2, kInSwKnob, kInSwH - 4, (kInSwH - 4) / 2, kText);
+  d.setTextColor(kDim, kBg);
+  d.drawString(mic ? "speaker off" : "monitor on", kInSwX + kInSwW + 10, kInSwY + 6);
+  idleInputDrawnMic = mic;
+  markDirty();
+}
 
 void drawIdleMuteVolume(bool force) {
   auto& d = draw();
+  drawIdleInputSwitch(force);
+  const bool speakerLive = idleInput == AudioInput::Line;
   if (force || idleMuteDrawn != idleMuted) {
     d.fillRect(kMuteX, kMuteY - 2, 84, kMuteBox + 6, kBg);
-    d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, kText);
+    d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, speakerLive ? kText : kDim);
     if (idleMuted) {
-      d.fillRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, kText);
+      d.fillRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, speakerLive ? kText : kDim);
     }
     d.setFont(&fonts::Font0);
-    d.setTextColor(kText, kBg);
+    d.setTextColor(speakerLive ? kText : kDim, kBg);
     d.drawString("Mute", kMuteX + kMuteBox + 6, kMuteY + 4);
     idleMuteDrawn = idleMuted;
     markDirty();
@@ -788,7 +1053,8 @@ void drawIdleMuteVolume(bool force) {
     d.drawRoundRect(kVolX, kVolY, kVolW, kVolH, 3, kDim);
     const int fill = (idleVolume * (kVolW - 4)) / 100;
     if (fill > 0) {
-      d.fillRoundRect(kVolX + 2, kVolY + 2, fill, kVolH - 4, 2, idleMuted ? kDim : kCyan);
+      const bool hot = speakerLive && !idleMuted;
+      d.fillRoundRect(kVolX + 2, kVolY + 2, fill, kVolH - 4, 2, hot ? kCyan : kDim);
     }
     char buf[8];
     std::snprintf(buf, sizeof(buf), "%d", idleVolume);
@@ -816,7 +1082,11 @@ void drawIdle(bool full) {
     d.drawString("AUDIO LEVEL", 12, 50);
     drawMeterScaleLabels(16, kScreenW - 32, 148);
     d.setTextColor(kDim, kBg);
-    d.drawString("Speaker: aim antenna by ear", 12, kScreenH - 14);
+    if (audioInputHasMic() && idleInput == AudioInput::Mic) {
+      d.drawString("Mic in — speaker monitor off", 12, kScreenH - 14);
+    } else {
+      d.drawString("Speaker: aim antenna by ear", 12, kScreenH - 14);
+    }
     idleMeter.fill = -1;
     idleMeter.hold = -1;
     idlePct = -1;
@@ -824,6 +1094,7 @@ void drawIdle(bool full) {
     idleClip = false;
     idleMuteDrawn = !idleMuted;
     idleVolDrawn = -1;
+    idleInputDrawnMic = idleInput != AudioInput::Mic;
     idleDrawn = true;
     drawIdleMuteVolume(true);
     markDirty();
@@ -865,7 +1136,13 @@ void drawIdle(bool full) {
     idlePct = pct;
     idleHoldPct = holdPct;
     idleClip = levels.clip;
-    markDirty();
+    // Soft-rotate is costly — don't dirty every peak tick or present never
+    // idles and touch polling feels dead.
+    static uint32_t meterDirtyAt = 0;
+    if (static_cast<uint32_t>(millis() - meterDirtyAt) >= 120u) {
+      meterDirtyAt = millis();
+      markDirty();
+    }
   }
   drawMeter(16, 112, kScreenW - 32, 28, levels.peak, levels.hold, idleMeter);
   drawIdleMuteVolume(false);
@@ -889,13 +1166,16 @@ void setIdleVolumeFromX(int x) {
 void pollIdleControls() {
   uint16_t tx = 0;
   uint16_t ty = 0;
-  const bool down = tft.getTouch(&tx, &ty);
+  const bool down = readTouch(tx, ty);
+  if (touchSuppressed(down)) {
+    return;
+  }
   const int x = static_cast<int>(tx);
   const int y = static_cast<int>(ty);
   if (!down) {
     if (wasDown && idleVolDragging) {
       idleVolDragging = false;
-      saveIdleAudioPrefs();
+      // Prefs flush is deferred in uiLoop — NVS erase mid-touch wedged I2C.
     }
     wasDown = false;
     return;
@@ -912,10 +1192,17 @@ void pollIdleControls() {
     lastTapMs = millis();
     if (x >= kScreenW - 40 && y <= 44) {
       enterSettings();
+    } else if (audioInputHasMic() && y >= kInSwY - 4 && y <= kInSwY + kInSwH + 8 && x >= kInSwX &&
+               x < kInSwX + kInSwW + 50) {
+      idleInput = (idleInput == AudioInput::Mic) ? AudioInput::Line : AudioInput::Mic;
+      audioSetInput(idleInput);
+      applyIdleMonitor();
+      // Defer NVS — flash erase during soft-rotate/present was a crash risk.
+      idleDrawn = false;
+      markDirty();
     } else if (x >= kMuteX && x < kMuteX + 80 && y >= kMuteY - 4 && y < kMuteY + kMuteBox + 8) {
       idleMuted = !idleMuted;
       applyIdleMonitor();
-      saveIdleAudioPrefs();
     }
   }
   wasDown = true;
@@ -1030,14 +1317,14 @@ void drawOptionsTab(bool full) {
 }
 
 uint16_t rgb888to565(uint8_t r, uint8_t g, uint8_t b) {
-  return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+  return packCanvas565(r, g, b);
 }
 
 // Stream a 24-bit BMP (top-down or bottom-up) scaled to fit the panel.
 // If captureBottom is set, stash the final bottom kViewNameH rows so the
 // filename overlay can be cleared with a tiny pushImage (no second SD read).
 bool drawBmpScaled(const char* path, bool captureBottom = false) {
-  File f = SD.open(path, FILE_READ);
+  File f = sstvFs().open(path, FILE_READ);
   if (!f) {
     return false;
   }
@@ -1100,8 +1387,8 @@ bool drawBmpScaled(const char* path, bool captureBottom = false) {
     }
   }
   static uint8_t rowBuf[2048];
-  static uint16_t line565[320];
-  tft.setSwapBytes(true);
+  static uint16_t line565[480];
+  applySwapBytes();
   for (int dy = 0; dy < dh; ++dy) {
     int sy = (dy * height) / dh;
     if (sy >= height) {
@@ -1124,7 +1411,15 @@ bool drawBmpScaled(const char* path, bool captureBottom = false) {
       line565[dx] = rgb888to565(r, g, b);
     }
     const int screenY = oy + dy;
-    tft.pushImage(ox, screenY, dw, 1, line565);
+#if defined(BOARD_HASYOND35)
+    if (gCanvasOk && screenY >= 0 && screenY < kScreenH) {
+      gCanvas.setSwapBytes(true);
+      gCanvas.pushImage(ox, screenY, dw, 1, line565);
+      gCanvas.setSwapBytes(false);
+    }
+#else
+    d.pushImage(ox, screenY, dw, 1, line565);
+#endif
     if (captureBottom && screenY >= kScreenH - kViewNameH && screenY < kScreenH) {
       const int row = screenY - (kScreenH - kViewNameH);
       uint16_t* dst = &viewBottomStrip[row * kScreenW + ox];
@@ -1136,10 +1431,9 @@ bool drawBmpScaled(const char* path, bool captureBottom = false) {
   if (captureBottom) {
     viewBottomStripValid = true;
   }
-  // Must stay true — live SSTV blitLine uses color565 + pushImage. Leaving
-  // false after a gallery view made the next decode look like rainbow static
-  // while the BMP (raw RGB888) was still correct.
-  tft.setSwapBytes(true);
+  // Restore swapBytes after gallery — live decode also uses pushImage with an
+  // explicit setSwapBytes around each line on Hosyond.
+  applySwapBytes();
   f.close();
   markDirty();
   return true;
@@ -1203,15 +1497,15 @@ bool pathIsPng(const char* path) {
 }
 
 bool drawPngScaled(const char* path) {
-  File f = SD.open(path, FILE_READ);
+  File f = sstvFs().open(path, FILE_READ);
   if (!f) {
     return false;
   }
   auto& d = draw();
   d.fillScreen(kBlack);
-  tft.setSwapBytes(true);
+  applySwapBytes();
   // maxW/maxH keeps aspect; black letterbox from fillScreen.
-  const bool ok = tft.drawPng(&f, 0, 0, kScreenW, kScreenH);
+  const bool ok = d.drawPng(&f, 0, 0, kScreenW, kScreenH);
   f.close();
   return ok;
 }
@@ -1226,8 +1520,14 @@ void pollImageViewerNameHide() {
   viewNameVisible = false;
   // BMP: blit saved strip. PNG: quick full redraw (no strip capture).
   if (viewBottomStripValid && viewBottomStrip) {
-    tft.setSwapBytes(true);
-    tft.pushImage(0, kScreenH - kViewNameH, kScreenW, kViewNameH, viewBottomStrip);
+#if defined(BOARD_HASYOND35)
+    gCanvas.setSwapBytes(true);
+    gCanvas.pushImage(0, kScreenH - kViewNameH, kScreenW, kViewNameH, viewBottomStrip);
+    gCanvas.setSwapBytes(false);
+#else
+    applySwapBytes();
+    draw().pushImage(0, kScreenH - kViewNameH, kScreenW, kViewNameH, viewBottomStrip);
+#endif
     markDirty();
   } else if (viewIsPng && fileCount > 0 && fileSel >= 0 && fileSel < fileCount) {
     if (drawPngScaled(files[fileSel].path)) {
@@ -1248,7 +1548,7 @@ bool showSelectedImage() {
   if (viewIsPng) {
     // Prefer the sibling BMP for display — same pixels, reliable decoder.
     char bmpPath[80];
-    if (pngSiblingBmpPath(bmpPath, sizeof(bmpPath), path) && SD.exists(bmpPath)) {
+    if (pngSiblingBmpPath(bmpPath, sizeof(bmpPath), path) && sstvFs().exists(bmpPath)) {
       ok = drawBmpScaled(bmpPath, true);
       viewIsPng = false;  // strip-restore path
     } else {
@@ -1334,7 +1634,7 @@ void showAdjacentImage(int delta) {
 void pollImageViewerGesture() {
   uint16_t tx = 0;
   uint16_t ty = 0;
-  const bool down = tft.getTouch(&tx, &ty);
+  const bool down = readTouch(tx, ty);
   const uint32_t now = millis();
   if (down) {
     if (!viewTouching) {
@@ -1397,11 +1697,15 @@ void drawAudioTab(bool full) {
     d.drawString("Raise into yellow; lower if it clips.", 10, 220);
     markDirty();
   }
+  // Soft-rotate present is expensive — refresh the live meter ~4 Hz, not
+  // every waveform paint, or the settings page never sees touch again.
   const uint32_t now = millis();
-  if (waveAt == 0 || static_cast<int32_t>(now - waveAt) >= 80) {
-    waveAt = now;
-    drawWaveform(10, 90, kScreenW - 20, 78);
+  const bool tick = (waveAt == 0 || static_cast<int32_t>(now - waveAt) >= 250);
+  if (!tick && !full) {
+    return;
   }
+  waveAt = now;
+  drawWaveform(10, 90, kScreenW - 20, 78);
   const AudioLevels levels = audioLevels();
   drawMeter(10, 178, kScreenW - 70, 22, levels.peak, levels.hold, audioMeter);
   int pct = static_cast<int>(levels.peak * 100.f + 0.5f);
@@ -1409,17 +1713,15 @@ void drawAudioTab(bool full) {
     pct = 150;
   }
   pct &= ~3;
-  if (pct != audioPct || levels.clip != audioClip) {
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%d%%", pct);
-    d.setFont(&fonts::Font2);
-    d.setTextColor(levels.clip ? kRed : kText, kPanel);
-    d.fillRect(kScreenW - 56, 176, 50, 26, kPanel);
-    d.drawString(levels.clip ? "CLIP" : buf, kScreenW - 54, 180);
-    audioPct = pct;
-    audioClip = levels.clip;
-    markDirty();
-  }
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "%d%%", pct);
+  d.setFont(&fonts::Font2);
+  d.setTextColor(levels.clip ? kRed : kText, kPanel);
+  d.fillRect(kScreenW - 56, 176, 50, 26, kPanel);
+  d.drawString(levels.clip ? "CLIP" : buf, kScreenW - 54, 180);
+  audioPct = pct;
+  audioClip = levels.clip;
+  markDirty();
 }
 
 void drawFileNameRow(lgfx::LovyanGFX& d, int idx, int y, int listX, int listW) {
@@ -1585,10 +1887,12 @@ void drawDecodeChrome() {
   const bool showToast = toastUntil && static_cast<int32_t>(millis() - toastUntil) < 0 && toast[0];
   if (showToast || holding) {
     if (!toastPainted) {
-      d.fillRect(0, 214, kScreenW, 26, kBg);
+      constexpr int kToastH = 26;
+      const int toastY = kScreenH - kToastH;
+      d.fillRect(0, toastY, kScreenW, kToastH, kBg);
       d.setFont(&fonts::Font2);
       d.setTextColor(kText, kBg);
-      d.drawString(toast[0] ? toast : "Done", 8, 218);
+      d.drawString(toast[0] ? toast : "Done", 8, toastY + 4);
       toastPainted = true;
       markDirty();
     }
@@ -1785,7 +2089,10 @@ void pollListArrowHold(int x, int y, uint32_t now) {
 void pollListGesture() {
   uint16_t tx = 0;
   uint16_t ty = 0;
-  const bool down = tft.getTouch(&tx, &ty);
+  const bool down = readTouch(tx, ty);
+  if (touchSuppressed(down)) {
+    return;
+  }
   const uint32_t now = millis();
   if (down) {
     if (!listTouching) {
@@ -1938,26 +2245,60 @@ void showSplash() {
   d.setFont(&fonts::FreeSansBold18pt7b);
   drawStrokedString(d, "KM7DOS", cx, cy + 44, kSplashYellow, kSplashMagenta, 3);
 
+#if defined(BOARD_HASYOND35)
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kText, kSplashBg);
+  d.setTextDatum(textdatum_t::bottom_center);
+  d.drawString("FW 2026-10-30p", cx, kScreenH - 6);
+#endif
+
   d.setTextDatum(textdatum_t::top_left);
 }
 
 }  // namespace
 
 void uiBegin() {
+#if !defined(BOARD_HASYOND35)
   pinMode(kPinLedR, OUTPUT);
   pinMode(kPinLedG, OUTPUT);
   pinMode(kPinLedB, OUTPUT);
+#endif
   ledSet(false, false, false);
   tft.init();
   tft.setRotation(kDisplayRotation);
   tft.setBrightness(255);
   tft.setTextWrap(false);
-  // Native uint16 RGB565 (from color565) must be byte-swapped for SPI.
-  // Without this, UI fillRect looks fine but SSTV write/push looks wrong.
-  tft.setSwapBytes(true);
-  tft.fillScreen(kBlack);
-  Serial.printf("native UI rot %d  %d x %d  %s\n", kDisplayRotation, tft.width(), tft.height(),
-#if defined(CYD_PANEL_ILI9341)
+  // CYD SPI needs byte-swap for pushImage; QSPI ST77922 does not.
+  tft.setSwapBytes(
+#if defined(BOARD_HASYOND35)
+      false
+#else
+      true
+#endif
+  );
+  tft.fillScreen(0x0000);
+#if defined(BOARD_HASYOND35)
+  // Reinforce invert after init — USB reset does not pulse the panel RST
+  // (tied to CHIP_PU); a full power-cycle is still required after first flash.
+  tft.invertDisplay(true);
+  gCanvas.setColorDepth(16);
+  gCanvas.setSwapBytes(false);
+  // Default sprite alloc is internal RAM — 480×320×2 will not fit. Must use PSRAM.
+  gCanvas.setPsram(true);
+  gCanvasOk = gCanvas.createSprite(kScreenW, kScreenH) != nullptr;
+  if (!gCanvasOk) {
+    Serial.printf("canvas %dx%d alloc failed (heap=%u psram=%u)\n", kScreenW, kScreenH,
+                  static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getFreePsram()));
+  } else {
+    Serial.printf("canvas %dx%d ok buf=%p soft-rot %.0f deg\n", kScreenW, kScreenH, gCanvas.getBuffer(),
+                  kPanelSoftRotateDeg);
+  }
+#endif
+  Serial.printf("native UI rot %d  panel %d x %d  ui %d x %d  %s\n", kDisplayRotation, tft.width(),
+                tft.height(), kScreenW, kScreenH,
+#if defined(BOARD_HASYOND35)
+                "ST77922"
+#elif defined(CYD_PANEL_ILI9341)
                 "ILI9341"
 #else
                 "ST7789"
@@ -1966,18 +2307,32 @@ void uiBegin() {
 
   loadIdleAudioPrefs();
 
+#if defined(BOARD_HASYOND35)
+  boardTouchBegin();
+#endif
+
   showSplash();
+  present(true);
   const uint32_t splashAt = millis();
-  // Robot 36 VIS lead-in on the speaker (~0.9 s); skip if muted.
-  if (!idleMuted) {
-    audioPlayRobot36Intro(idleVolume > 0 ? idleVolume : 55);
-  }
+  // Always play the boot chirp on Hosyond so a muted NVS pref can't hide a
+  // dead speaker path. Mute still gates live line-monitor afterwards.
+  Serial.printf("AUD prefs mute=%d vol=%d\n", idleMuted ? 1 : 0, idleVolume);
+  audioPlayRobot36Intro(idleVolume > 0 ? idleVolume : 70);
   // Intro is ~2 s; keep the splash up a moment after the audio tails off.
   const int32_t remain = 3000 - static_cast<int32_t>(millis() - splashAt);
   if (remain > 0) {
     delay(static_cast<uint32_t>(remain));
   }
   enterIdle();
+  // Boot transition — no finger down; make sure suppress is clear.
+  suppressTouchUntilUp = false;
+  wasDown = false;
+  drawIdle(true);  // paint idle onto the canvas before the forced present
+  present(true);
+#if defined(BOARD_HASYOND35)
+  // Splash / ES8311 I2C traffic can leave the shared bus odd — re-sync touch.
+  boardTouchBegin();
+#endif
 }
 
 void uiPollSerial() {
@@ -1987,6 +2342,14 @@ void uiPollSerial() {
 }
 
 void uiLoop() {
+#if defined(BOARD_HASYOND35)
+  // Flush deferred audio prefs once per second while idle (not mid-tap).
+  static uint32_t prefsAt = 0;
+  if (screen == Screen::Idle && !wasDown && static_cast<uint32_t>(millis() - prefsAt) > 1000u) {
+    prefsAt = millis();
+    saveIdleAudioPrefs();
+  }
+#endif
   uiPollSerial();
 
   gpsPoll();

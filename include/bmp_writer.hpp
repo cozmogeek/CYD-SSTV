@@ -16,6 +16,7 @@ class BmpWriter {
   void abort();
   bool isOpen() const { return open_; }
   int rows() const { return rows_; }
+  int height() const { return height_; }
   const char* path() const { return path_; }
 
  private:

@@ -2,9 +2,9 @@
 
 #include "config.h"
 #include "gps_clock.hpp"
+#include "sstv_fs.hpp"
 
 #include <Arduino.h>
-#include <SD.h>
 #include <SPI.h>
 
 #include <cstdio>
@@ -13,7 +13,9 @@
 
 namespace {
 
+#if !defined(BOARD_HASYOND35)
 SPIClass gSd(VSPI);
+#endif
 bool gReady = false;
 
 bool endsWithAudio(const char* name) {
@@ -65,7 +67,7 @@ void consider(AudioFileInfo* out, int maxFiles, int& count, const char* dir, con
 }
 
 void scanDir(AudioFileInfo* out, int maxFiles, int& count, const char* dir, NameFilter filter) {
-  File folder = SD.open(dir);
+  File folder = sstvFs().open(dir);
   if (!folder || !folder.isDirectory()) {
     if (folder) {
       folder.close();
@@ -126,7 +128,7 @@ int sequenceFromName(const char* base) {
 
 int nextSequence() {
   int maxN = 0;
-  File folder = SD.open("/sstv");
+  File folder = sstvFs().open("/sstv");
   if (!folder) {
     return 1;
   }
@@ -147,29 +149,41 @@ int nextSequence() {
 
 bool pickFreePath(char* out, size_t outLen, const char* stem) {
   std::snprintf(out, outLen, "%s.bmp", stem);
-  if (!SD.exists(out)) {
+  if (!sstvFs().exists(out)) {
     return true;
   }
   for (int n = 2; n < 1000; ++n) {
     std::snprintf(out, outLen, "%s_%d.bmp", stem, n);
-    if (!SD.exists(out)) {
+    if (!sstvFs().exists(out)) {
       return true;
     }
   }
   return false;
 }
 
-}  // namespace
-
+#if !defined(BOARD_HASYOND35)
 bool tryMount(uint32_t hz) {
   if (SD.begin(kPinSdCs, gSd, hz)) {
-    SD.mkdir("/sstv");
+    sstvFs().mkdir("/sstv");
     return true;
   }
   return false;
 }
+#endif
+
+}  // namespace
 
 bool storageBegin() {
+#if defined(BOARD_HASYOND35)
+  SD_MMC.setPins(kPinSdClk, kPinSdCmd, kPinSdD0, kPinSdD1, kPinSdD2, kPinSdD3);
+  gReady = SD_MMC.begin("/sdcard", true);
+  if (gReady) {
+    sstvFs().mkdir("/sstv");
+    Serial.println("SD_MMC mounted");
+  } else {
+    Serial.println("SD_MMC not found");
+  }
+#else
   gSd.begin(kPinSdSck, kPinSdMiso, kPinSdMosi, kPinSdCs);
   pinMode(kPinSdCs, OUTPUT);
   digitalWrite(kPinSdCs, HIGH);
@@ -182,6 +196,7 @@ bool storageBegin() {
   } else {
     Serial.println("SD card not found");
   }
+#endif
   return gReady;
 }
 
@@ -201,20 +216,32 @@ bool storagePoll(bool allowMount) {
 
   const bool was = gReady;
   if (gReady) {
-    File root = SD.open("/");
+    File root = sstvFs().open("/");
     if (!root) {
+#if defined(BOARD_HASYOND35)
+      SD_MMC.end();
+#else
       SD.end();
+#endif
       gReady = false;
       Serial.println("SD card removed");
     } else {
       root.close();
     }
   } else if (allowMount) {
+#if defined(BOARD_HASYOND35)
+    if (SD_MMC.begin("/sdcard", true)) {
+      gReady = true;
+      sstvFs().mkdir("/sstv");
+      Serial.println("SD_MMC mounted");
+    }
+#else
     // Hot-plug mount at the safer SPI rate; speed isn't critical for listing.
     if (tryMount(4000000)) {
       gReady = true;
       Serial.println("SD card mounted");
     }
+#endif
   }
   return was != gReady;
 }
@@ -224,7 +251,7 @@ bool makeImagePath(char* out, size_t outLen) {
   if (!gReady || !out || outLen < 36) {
     return false;
   }
-  SD.mkdir("/sstv");
+  sstvFs().mkdir("/sstv");
   int year, month, day, hour, minute, second;
   if (gpsClock(year, month, day, hour, minute, second)) {
     char stem[48];
@@ -237,7 +264,7 @@ bool makeImagePath(char* out, size_t outLen) {
   // No GPS (or timestamp exhausted): SSTV_0001.bmp, SSTV_0002.bmp, …
   for (int n = nextSequence(); n < 100000; ++n) {
     std::snprintf(out, outLen, "/sstv/SSTV_%04d.bmp", n);
-    if (!SD.exists(out)) {
+    if (!sstvFs().exists(out)) {
       return true;
     }
   }
@@ -270,8 +297,8 @@ bool deleteStorageFile(const char* path) {
   if (!gReady || !path || path[0] == 0) {
     return false;
   }
-  if (!SD.exists(path)) {
+  if (!sstvFs().exists(path)) {
     return false;
   }
-  return SD.remove(path);
+  return sstvFs().remove(path);
 }

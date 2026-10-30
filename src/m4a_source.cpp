@@ -1,5 +1,7 @@
 #include "m4a_source.hpp"
 
+#include "sstv_fs.hpp"
+
 #include <Arduino.h>
 
 #include <cstdio>
@@ -484,7 +486,7 @@ bool AudioFileSourceM4A::open(const char* filename) {
     return fail("null path");
   }
   Serial.printf("M4A open: %s\n", filename);
-  file_ = SD.open(filename, FILE_READ);
+  file_ = sstvFs().open(filename, FILE_READ);
   if (!file_) {
     return fail("SD open failed");
   }

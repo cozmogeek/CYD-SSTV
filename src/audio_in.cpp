@@ -1,3 +1,5 @@
+#if !defined(BOARD_HASYOND35)
+
 #include "audio_in.hpp"
 
 #include "pipeline.hpp"
@@ -115,6 +117,10 @@ float refreshHoldPeak(float mag, uint32_t now) {
 }
 
 }  // namespace
+
+void audioInvalidateRateCal() {
+  gRateApplied = false;
+}
 
 void audioBegin() {
   std::memset(gScopeMin, 0, sizeof(gScopeMin));
@@ -498,3 +504,17 @@ void audioPlayRobot36Intro(int volumePct) {
 
   dac_output_voltage(DAC_CHANNEL_2, 128);
 }
+
+void audioSetInput(AudioInput) {
+  // CYD only has line-in on GPIO 35.
+}
+
+AudioInput audioGetInput() {
+  return AudioInput::Line;
+}
+
+bool audioInputHasMic() {
+  return false;
+}
+
+#endif  // !BOARD_HASYOND35

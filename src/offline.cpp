@@ -1,5 +1,6 @@
 #include "offline.hpp"
 
+#include "audio_in.hpp"
 #include "config.h"
 #include "pipeline.hpp"
 #include "sstv_decoder.hpp"
@@ -9,13 +10,13 @@
 
 #include <Arduino.h>
 #include <AudioFileSourceBuffer.h>
+#include <AudioFileSourceFS.h>
 #include <AudioFileSourceID3.h>
-#include <AudioFileSourceSD.h>
 #include <AudioGenerator.h>
 #include <AudioGeneratorAAC.h>
 #include <AudioGeneratorMP3.h>
 #include <AudioOutput.h>
-#include <SD.h>
+#include "sstv_fs.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -503,7 +504,7 @@ bool openWav(const char* path) {
   if (!path) {
     return wavFail("null path");
   }
-  gWav.file = SD.open(path);
+  gWav.file = sstvFs().open(path);
   if (!gWav.file) {
     return wavFail("SD open failed");
   }
@@ -683,7 +684,8 @@ bool OfflineJob::beginCompressed(const char* path) {
   out_ = out;
 
   if (codec_ == Codec::Mp3) {
-    auto* file = new AudioFileSourceSD(path);
+    // AudioFileSourceSD is SPI-only; Hosyond uses SD_MMC via sstvFs().
+    auto* file = new AudioFileSourceFS(sstvFs(), path);
     if (!file->isOpen()) {
       delete file;
       stopCompressed();
@@ -736,7 +738,7 @@ bool OfflineJob::beginCompressed(const char* path) {
       Serial.println("M4A: HE-AAC/SBR present, using half-rate core PCM");
     }
   } else {
-    auto* sd = new AudioFileSourceSD(path);
+    auto* sd = new AudioFileSourceFS(sstvFs(), path);
     if (!sd->isOpen()) {
       delete sd;
       stopCompressed();
@@ -784,12 +786,8 @@ void OfflineJob::stopCompressed() {
     id3_ = nullptr;
   }
   if (src_) {
-    if (codec_ == Codec::Aac) {
-      // May be M4A or SD; both derive from AudioFileSource.
-      delete static_cast<AudioFileSource*>(src_);
-    } else {
-      delete static_cast<AudioFileSourceSD*>(src_);
-    }
+    // MP3/AAC/M4A sources all derive from AudioFileSource (FS or demux).
+    delete static_cast<AudioFileSource*>(src_);
     src_ = nullptr;
   }
   if (out_) {
@@ -816,6 +814,10 @@ bool OfflineJob::start(const char* path) {
   skipLeft_ = 0;
   pipelineSetLive(false);
   vTaskDelay(pdMS_TO_TICKS(50));
+  // Offline PCM is resampled to the board nominal rate — never leave the
+  // decoder on a live-measured ADC Fs (that shears chroma into purple/green).
+  pipelineDecoder().setSampleRate(sstvSampleRateHz());
+  audioInvalidateRateCal();
   pipelineDecoder().reset();
   PipeEvent stale;
   while (pipelinePoll(stale)) {

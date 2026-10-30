@@ -877,15 +877,17 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
       break;
     }
 
-    // Slant: accept ±3% of one line, or (Robot36) ±3% of two lines — ISS often
+    // Slant: accept ±5% of one line, or (Robot36) ±5% of two lines — ISS often
     // only pulses sync every other line (~300 ms). Treat those as good sync so
     // we don't burn the timeout and can still trim mean_samples_per_line.
+    // ±3% was too tight when board Fs is a fraction off (Hosyond APLL): every
+    // edge looked "bad", we burned 1 s/line, and aborted around 20% of R36.
     if (sync_found) {
       const uint32_t nominal = modes[decode_mode].samples_per_line / m_scale;
-      const uint32_t lo = (97 * nominal) / 100;
-      const uint32_t hi = (103 * nominal) / 100;
-      const uint32_t lo2 = (97 * 2 * nominal) / 100;
-      const uint32_t hi2 = (103 * 2 * nominal) / 100;
+      const uint32_t lo = (95 * nominal) / 100;
+      const uint32_t hi = (105 * nominal) / 100;
+      const uint32_t lo2 = (95 * 2 * nominal) / 100;
+      const uint32_t hi2 = (105 * 2 * nominal) / 100;
       const bool good1 = line_length > lo && line_length < hi;
       const bool good2 =
           (decode_mode == robot36 || decode_mode == robot72) && line_length > lo2 && line_length < hi2;
@@ -896,15 +898,16 @@ void c_sstv_decoder :: decode_sample(uint16_t magnitude, uint16_t frequency, uin
             round(1.0 * m_scale * samples_since_confirmed / modes[decode_mode].samples_per_line));
         if (m_auto_slant_correction && num_lines > 0) {
           const uint32_t estimate = (m_scale * samples_since_confirmed) / num_lines;
-          const uint32_t elo = (97 * modes[decode_mode].samples_per_line) / 100;
-          const uint32_t ehi = (103 * modes[decode_mode].samples_per_line) / 100;
+          const uint32_t elo = (95 * modes[decode_mode].samples_per_line) / 100;
+          const uint32_t ehi = (105 * modes[decode_mode].samples_per_line) / 100;
           if (estimate >= elo && estimate <= ehi) {
             mean_samples_per_line = mean_samples_per_line - (mean_samples_per_line >> 3) + (estimate >> 3);
           }
         }
-      } else if (sync_timeout > m_Fs) {
-        // One bad sync edge: shave one second off the lost-signal budget.
-        sync_timeout -= static_cast<uint32_t>(m_Fs);
+      } else if (sync_timeout > m_Fs / 4) {
+        // Nibble the lost-signal budget — Fs skew makes most edges "bad" even
+        // while lines are still decoding. True dead carrier still ends (~5 min).
+        sync_timeout -= static_cast<uint32_t>(m_Fs) / 8;
         if (sync_timeout < static_cast<uint32_t>(m_Fs)) {
           state = detect_sync;
           sync_counter = 0;

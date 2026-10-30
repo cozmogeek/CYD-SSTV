@@ -11,15 +11,28 @@ struct AudioLevels {
   bool clip;
 };
 
+enum class AudioInput : uint8_t {
+  Mic = 0,   // onboard MEMS (Hosyond); not available on CYD
+  Line = 1,  // radio line-in
+};
+
 void audioBegin();
 void audioTask(void* arg);
+// After offline forces the decoder back to the board nominal rate, clear the
+// one-shot flag so live can re-apply the measured ADC Fs.
+void audioInvalidateRateCal();
 
 AudioLevels audioLevels();
 void audioCopyScope(int16_t* minOut, int16_t* maxOut);
 
-// Live speaker monitor (GPIO 26 / onboard amp). volumePct 0–100.
-// Only feed the DAC while enabled; otherwise holds mid-scale silence.
+// Live speaker monitor. volumePct 0–100.
+// On Hosyond, monitor is forced off while input is Mic (feedback).
 void audioSetMonitor(bool enabled, int volumePct);
 
-// Blocking Robot 36 VIS lead-in on the SPEAK amp (for splash). volumePct 0–100.
+// Capture source. Default Mic on Hosyond, Line on CYD.
+void audioSetInput(AudioInput input);
+AudioInput audioGetInput();
+bool audioInputHasMic();  // false on CYD
+
+// Blocking Robot 36 VIS lead-in on the speaker (splash). volumePct 0–100.
 void audioPlayRobot36Intro(int volumePct);

@@ -1,6 +1,6 @@
 #include "bmp_writer.hpp"
 
-#include <SD.h>
+#include "sstv_fs.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -30,14 +30,14 @@ bool BmpWriter::open(const char* path, int width, int height) {
   if (!path || width < 1 || height < 1 || width > 2000) {
     return false;
   }
-  File file = SD.open(path, FILE_WRITE);
+  File file = sstvFs().open(path, FILE_WRITE);
   if (!file) {
     return false;
   }
   // Truncate a leftover file with the same name.
   file.close();
-  SD.remove(path);
-  file = SD.open(path, FILE_WRITE);
+  sstvFs().remove(path);
+  file = sstvFs().open(path, FILE_WRITE);
   if (!file) {
     return false;
   }
@@ -68,7 +68,7 @@ bool BmpWriter::open(const char* path, int width, int height) {
   File* out = static_cast<File*>(file_);
   if (out->write(hdr, sizeof(hdr)) != sizeof(hdr)) {
     close();
-    SD.remove(path);
+    sstvFs().remove(path);
     return false;
   }
   open_ = true;
@@ -130,7 +130,7 @@ void BmpWriter::close() {
     file_ = nullptr;
     open_ = false;
     if (path_[0]) {
-      SD.remove(path_);
+      sstvFs().remove(path_);
     }
     path_[0] = 0;
     return;
@@ -155,7 +155,7 @@ void BmpWriter::abort() {
   open_ = false;
   rows_ = 0;
   if (path_[0]) {
-    SD.remove(path_);
+    sstvFs().remove(path_);
     path_[0] = 0;
   }
 }
