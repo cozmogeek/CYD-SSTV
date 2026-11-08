@@ -196,15 +196,21 @@ constexpr int kListW = 214;
 constexpr int kBtnX = 230;
 constexpr int kListTop = 72;
 #endif
-constexpr int kListRowH = 20;
+// Slightly tighter than 20 so ~5 more names fit; Font2 still clears.
+constexpr int kListRowH = 18;
+// Square up/down hit targets (same width as Decode/Delete column).
+constexpr int kListArrowH = kBtnW;
+// Taller Decode / Delete hit target for finger taps.
+constexpr int kListActH = 48;
+constexpr int kListActY = kScreenH - kListActH - 4;
+// List is left of the button column — use full panel height. Images and Files
+// share these constants, so both lists stay the same height.
 constexpr int kListRows = (kScreenH - kListTop - 4) / kListRowH;
-constexpr int kListArrowH = 28;
-constexpr int kListActH = 30;
 constexpr int kMaxListFiles = 64;
 
 inline int listArrowUpY() { return kListTop; }
 inline int listArrowDownY() { return kListTop + kListArrowH + 4; }
-inline int listActY() { return kScreenH - kListActH - 4; }
+inline int listActY() { return kListActY; }
 
 bool holding = false;
 bool stopPainted = false;
@@ -339,13 +345,55 @@ void markDirty() {
   gPresentDirty = true;
 #endif
 }
-void present(bool force = false) {
+
+void markDirtyRows(int y0, int y1) {
+#if defined(BOARD_HASYOND35)
+  (void)y0;
+  (void)y1;
+  gPresentDirty = true;
+#else
+  (void)y0;
+  (void)y1;
+#endif
+}
+
+void present(bool force = false);  // defined below; presentFull needs the decl
+
+// Abort any in-flight strip pass and push the whole soft-rotated frame now.
+void presentFull() {
+#if defined(BOARD_HASYOND35)
+  gPresentBusy = false;
+  gPresentPy = 0;
+  gPresentDirty = true;
+  present(true);
+#endif
+}
+
+void present(bool force) {
 #if defined(BOARD_HASYOND35)
   if (!gCanvasOk) {
     return;
   }
   static uint32_t lastMs = 0;
   const uint32_t now = millis();
+
+  // Decode paints the canvas every scanline. A multi-tick strip present reads a
+  // moving target → vertical blocks out of order, then DMA garbage. Always
+  // finish the whole frame in one call, throttled to ~12 Hz while decoding.
+  if (screen == Screen::Decode && !force) {
+    if (!gPresentDirty) {
+      return;
+    }
+    if (gPresentBusy) {
+      // Drop the stale mid-frame pass; we'll push a coherent snapshot below.
+      gPresentBusy = false;
+      gPresentPy = 0;
+    }
+    if (static_cast<uint32_t>(now - lastMs) < 80u) {
+      return;
+    }
+    force = true;
+  }
 
   // Never restart a mid-frame pass when markDirty() fires (idle meter used to
   // reset py→0 every tick → only the left sliver updated, splash stuck).
@@ -354,7 +402,7 @@ void present(bool force = false) {
     if (!(force || gPresentDirty)) {
       return;
     }
-    const uint32_t minGap = (screen == Screen::Decode) ? 120u : 40u;
+    const uint32_t minGap = 40u;
     if (!force && static_cast<uint32_t>(now - lastMs) < minGap) {
       return;
     }
@@ -370,48 +418,49 @@ void present(bool force = false) {
     return;
   }
 
-  // force: finish the whole frame (splash / first paint). Else one strip.
-  constexpr int kStrip = 60;
+  // force: whole frame in this call. Otherwise one strip per UI tick.
+  const int kStrip = (screen == Screen::Settings) ? 160 : 80;
   const int budget = force ? 480 : kStrip;
-  // Ping-pong — pushImage may DMA from this buffer; overwriting one line
-  // while the bus still reads it produced rainbow static over real shapes.
-  static uint16_t lineA[320];
-  static uint16_t lineB[320];
+  // Ping-pong multi-row bands — fewer DMA setups than 1-line pushes, and
+  // pushImage may still DMA from the buffer we just filled.
+  constexpr int kBand = 8;
+  static uint16_t bandA[320 * kBand];
+  static uint16_t bandB[320 * kBand];
   static bool useA = true;
   const int pyEnd = gPresentPy + budget > 480 ? 480 : gPresentPy + budget;
   tft.setSwapBytes(false);
   tft.startWrite();
   if (kPanelSoftRotateDeg == 90.f) {
-    for (int py = gPresentPy; py < pyEnd; ++py) {
-      uint16_t* line = useA ? lineA : lineB;
+    for (int py0 = gPresentPy; py0 < pyEnd;) {
+      const int h = (pyEnd - py0) > kBand ? kBand : (pyEnd - py0);
+      uint16_t* band = useA ? bandA : bandB;
       useA = !useA;
-      for (int px = 0; px < 320; ++px) {
-        line[px] = src[(319 - px) * kScreenW + py];
+      for (int i = 0; i < h; ++i) {
+        const int py = py0 + i;
+        uint16_t* line = band + i * 320;
+        for (int px = 0; px < 320; ++px) {
+          line[px] = src[(319 - px) * kScreenW + py];
+        }
       }
       tft.waitDMA();
-      tft.pushImage(0, py, 320, 1, line);
-      if (force && (py & 31) == 31) {
-        tft.waitDMA();
-        tft.endWrite();
-        yield();
-        tft.startWrite();
-      }
+      tft.pushImage(0, py0, 320, h, band);
+      py0 += h;
     }
   } else {
-    for (int py = gPresentPy; py < pyEnd; ++py) {
-      uint16_t* line = useA ? lineA : lineB;
+    for (int py0 = gPresentPy; py0 < pyEnd;) {
+      const int h = (pyEnd - py0) > kBand ? kBand : (pyEnd - py0);
+      uint16_t* band = useA ? bandA : bandB;
       useA = !useA;
-      for (int px = 0; px < 320; ++px) {
-        line[px] = src[px * kScreenW + (479 - py)];
+      for (int i = 0; i < h; ++i) {
+        const int py = py0 + i;
+        uint16_t* line = band + i * 320;
+        for (int px = 0; px < 320; ++px) {
+          line[px] = src[px * kScreenW + (479 - py)];
+        }
       }
       tft.waitDMA();
-      tft.pushImage(0, py, 320, 1, line);
-      if (force && (py & 31) == 31) {
-        tft.waitDMA();
-        tft.endWrite();
-        yield();
-        tft.startWrite();
-      }
+      tft.pushImage(0, py0, 320, h, band);
+      py0 += h;
     }
   }
   tft.waitDMA();
@@ -471,6 +520,7 @@ void enterSettings(Tab start = Tab::Options);
 void switchSettingsTab(Tab next);
 void enterChargeMode();
 void leaveChargeMode();
+void drawStop();
 #if defined(BOARD_HASYOND35)
 void selectRailTab(Tab next);
 void toggleBattDisplay();
@@ -1190,7 +1240,10 @@ void enterDecode(bool fromFile) {
   toastPainted = false;
   readPct = -1;
   readWasScan = false;
-  markDirty();
+  drawStop();
+  stopPainted = true;
+  // One-shot soft-rotate so the decode screen isn't painted in crawling strips.
+  presentFull();
 }
 
 void drawStop() {
@@ -1287,6 +1340,7 @@ void blitLine(const PipeEvent& ev) {
   for (int y = y0; y < y1; ++y) {
     canvasPushRgb565Line(y, pix, kScreenW);
   }
+  markDirtyRows(y0, y1);
 #else
   applySwapBytes();
   auto& d = draw();
@@ -1328,12 +1382,8 @@ void handleEvent(const PipeEvent& ev) {
     }
     blitLine(ev);
     emitted += 1;
-    // Avoid redrawing STOP every line — it forced a soft-rotate present storm.
-    if ((emitted & 7) == 1) {
-      drawStop();
-    } else {
-      markDirty();
-    }
+    // STOP is painted once on Lock/enterDecode. Per-line markDirty/drawStop
+    // forced full soft-rotate presents and made offline decode crawl.
     return;
   }
   if (ev.kind == PipeKind::End) {
@@ -1354,32 +1404,37 @@ void handleEvent(const PipeEvent& ev) {
 }
 
 // Main-screen meter + backlight + Standby/Capture. Mute/Vol live in Settings.
+constexpr int kMeterX = 16;
+constexpr int kMeterY = 112;
+constexpr int kMeterH = 28;
 #if defined(BOARD_HASYOND35)
 constexpr int kMeterW = kScreenW - kRailW - 32;
-constexpr int kBlX = 56;
-constexpr int kBlY = 200;
+constexpr int kBlX = 16;
+constexpr int kBlY = 210;
 constexpr int kBlW = kScreenW - kRailW - kBlX - 16;
 constexpr int kModeY = 268;
 #else
 constexpr int kMeterW = kScreenW - 32;
-constexpr int kBlX = 56;
-constexpr int kBlY = 168;
+constexpr int kBlX = 16;
+constexpr int kBlY = 176;
 constexpr int kBlW = kScreenW - kBlX - 16;
-constexpr int kModeY = 204;
+constexpr int kModeY = 208;
 #endif
 constexpr int kBlH = 22;
 constexpr int kModeW = 72;
 constexpr int kModeH = 28;
 constexpr int kModeKnob = 24;
 inline int modeTrackX() { return (contentW() - kModeW) / 2; }
+inline int meterCenterX() { return kMeterX + kMeterW / 2; }
+inline int blCenterX() { return kBlX + kBlW / 2; }
 
 // Settings Options: mute / volume (and Mic/Line when both exist).
 constexpr int kMuteX = 16;
-constexpr int kMuteY = 148;
+constexpr int kMuteY = 100;
 constexpr int kMuteBox = 22;
-constexpr int kVolX = 110;
-constexpr int kVolY = 150;
-constexpr int kChargeBtnY = 230;
+constexpr int kVolX = 16;
+constexpr int kVolY = 168;
+constexpr int kChargeBtnY = 236;
 constexpr int kChargeBtnH = 36;
 #if defined(BOARD_HASYOND35)
 constexpr int kVolW = kScreenW - kRailW - kVolX - 16;
@@ -1392,6 +1447,7 @@ constexpr int kInSwY = 130;
 constexpr int kInSwW = 56;
 constexpr int kInSwH = 22;
 constexpr int kInSwKnob = 18;
+inline int volCenterX() { return kVolX + kVolW / 2; }
 
 void drawCaptureModeSwitch(bool force) {
   if (!force && idleCaptureDrawn == idleCapture) {
@@ -1421,19 +1477,19 @@ void drawBacklightSlider(bool force) {
     return;
   }
   auto& d = draw();
-  d.fillRect(kBlX - 44, kBlY - 14, kBlW + 56, kBlH + 20, kBg);
+  d.fillRect(kBlX, kBlY - 18, kBlW, kBlH + 24, kBg);
   d.setFont(&fonts::Font0);
   d.setTextColor(kDim, kBg);
-  d.drawString("Light", kBlX - 40, kBlY + 4);
+  d.setTextDatum(textdatum_t::middle_center);
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "Backlight  %d%%", idleBrightness);
+  d.drawString(buf, blCenterX(), kBlY - 10);
+  d.setTextDatum(textdatum_t::top_left);
   d.drawRoundRect(kBlX, kBlY, kBlW, kBlH, 3, kDim);
   const int fill = (idleBrightness * (kBlW - 4)) / 100;
   if (fill > 0) {
     d.fillRoundRect(kBlX + 2, kBlY + 2, fill, kBlH - 4, 2, kCyan);
   }
-  char buf[8];
-  std::snprintf(buf, sizeof(buf), "%d", idleBrightness);
-  d.setTextColor(kText, kBg);
-  d.drawString(buf, kBlX + kBlW - 22, kBlY - 12);
   idleBlDrawn = idleBrightness;
   markDirty();
 }
@@ -1459,7 +1515,7 @@ void drawIdle(bool full) {
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
     d.drawString(idleCapture ? "AUDIO LEVEL" : "STANDBY — MIC OFF", 12, 50);
-    drawMeterScaleLabels(16, kMeterW, 148);
+    drawMeterScaleLabels(kMeterX, kMeterW, kMeterY + kMeterH + 8);
     idleMeter.fill = -1;
     idleMeter.hold = -1;
     idlePct = -1;
@@ -1492,20 +1548,22 @@ void drawIdle(bool full) {
   if (pct != idlePct || holdPct != idleHoldPct || levels.clip != idleClip) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%d%%", pct);
-    d.fillRect(12, 64, 250, 34, kBg);
+    d.fillRect(kMeterX, kMeterY - 48, kMeterW, 46, kBg);
+    d.setTextDatum(textdatum_t::middle_center);
     d.setFont(&fonts::Font4);
     d.setTextColor((idleCapture && levels.clip) ? kRed : kText, kBg);
-    d.drawString(buf, 12, 64);
+    d.drawString(buf, meterCenterX(), kMeterY - 34);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
     char holdBuf[24];
     std::snprintf(holdBuf, sizeof(holdBuf), "pk %d%%", holdPct);
-    d.drawString(holdBuf, 100, 78);
+    d.drawString(holdBuf, meterCenterX(), kMeterY - 14);
     if (idleCapture && levels.clip) {
       d.setFont(&fonts::Font2);
       d.setTextColor(kRed, kBg);
-      d.drawString("CLIP", 170, 76);
+      d.drawString("CLIP", meterCenterX() + 70, kMeterY - 34);
     }
+    d.setTextDatum(textdatum_t::top_left);
     idlePct = pct;
     idleHoldPct = holdPct;
     idleClip = idleCapture && levels.clip;
@@ -1515,8 +1573,8 @@ void drawIdle(bool full) {
       markDirty();
     }
   }
-  drawMeter(16, 112, kMeterW, 28, idleCapture ? levels.peak : 0.f, idleCapture ? levels.hold : 0.f,
-            idleMeter);
+  drawMeter(kMeterX, kMeterY, kMeterW, kMeterH, idleCapture ? levels.peak : 0.f,
+            idleCapture ? levels.hold : 0.f, idleMeter);
   drawBacklightSlider(false);
   drawCaptureModeSwitch(false);
   drawIdleHeaderIcons(false);
@@ -1731,31 +1789,32 @@ void drawSettingsMuteVolume(bool force) {
   auto& d = draw();
   const bool volLive = audioInputHasLine() && idleInput == AudioInput::Line && !idleMuted;
   if (force || idleMuteDrawn != idleMuted) {
-    d.fillRect(kMuteX, kMuteY - 2, 90, kMuteBox + 6, kPanel);
-    d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, kText);
+    d.fillRect(kMuteX, kMuteY - 2, 120, kMuteBox + 6, kPanel);
+    // Match the PNG checkbox: rounded outline, cyan fill when on.
+    d.drawRoundRect(kMuteX, kMuteY, kMuteBox, kMuteBox, 3, kText);
     if (idleMuted) {
-      d.fillRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, kText);
+      d.fillRoundRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, 2, kCyan);
     }
-    d.setFont(&fonts::Font0);
+    d.setFont(&fonts::Font2);
     d.setTextColor(kText, kPanel);
-    d.drawString("Mute", kMuteX + kMuteBox + 6, kMuteY + 4);
+    d.drawString("Mute", kMuteX + kMuteBox + 12, kMuteY + 2);
     idleMuteDrawn = idleMuted;
     markDirty();
   }
   if (force || idleVolDrawn != idleVolume) {
-    d.fillRect(kVolX - 40, kVolY - 14, kVolW + 48, kVolH + 20, kPanel);
+    d.fillRect(kVolX, kVolY - 18, kVolW, kVolH + 24, kPanel);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kPanel);
-    d.drawString("Vol", kVolX - 28, kVolY + 4);
+    d.setTextDatum(textdatum_t::middle_center);
+    char buf[28];
+    std::snprintf(buf, sizeof(buf), "Speaker volume  %d%%", idleVolume);
+    d.drawString(buf, volCenterX(), kVolY - 10);
+    d.setTextDatum(textdatum_t::top_left);
     d.drawRoundRect(kVolX, kVolY, kVolW, kVolH, 3, kDim);
     const int fill = (idleVolume * (kVolW - 4)) / 100;
     if (fill > 0) {
       d.fillRoundRect(kVolX + 2, kVolY + 2, fill, kVolH - 4, 2, volLive ? kCyan : kDim);
     }
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "%d", idleVolume);
-    d.setTextColor(kText, kPanel);
-    d.drawString(buf, kVolX + kVolW - 22, kVolY - 12);
     idleVolDrawn = idleVolume;
     markDirty();
   }
@@ -1782,13 +1841,6 @@ void drawOptionsTab(bool full) {
   d.setTextColor(kDim, kPanel);
   d.drawString("After each BMP, write a matching .png in /sstv.", kBoxX, kBoxY + 30);
 
-  if (audioInputHasLine()) {
-    d.setTextColor(kDim, kPanel);
-    d.drawString("Speaker monitor (line-in only)", kMuteX, kMuteY - 18);
-  } else {
-    d.setTextColor(kDim, kPanel);
-    d.drawString("Speaker (boot chirp / future TX)", kMuteX, kMuteY - 18);
-  }
   idleMuteDrawn = !idleMuted;
   idleVolDrawn = -1;
   idleInputDrawnMic = idleInput != AudioInput::Mic;
@@ -1799,10 +1851,13 @@ void drawOptionsTab(bool full) {
   d.fillRoundRect(kMuteX, kChargeBtnY, btnW, kChargeBtnH, 6, kTeal);
   d.setFont(&fonts::Font2);
   d.setTextColor(kBlack, kTeal);
-  d.drawString("Charging mode", kMuteX + 12, kChargeBtnY + 8);
+  d.setTextDatum(textdatum_t::middle_center);
+  d.drawString("Charging mode", kMuteX + btnW / 2, kChargeBtnY + kChargeBtnH / 2);
   d.setFont(&fonts::Font0);
   d.setTextColor(kDim, kPanel);
-  d.drawString("Screen/mic off — tap anywhere to wake", kMuteX, kChargeBtnY + kChargeBtnH + 6);
+  d.drawString("Screen/mic off — tap anywhere to wake", kMuteX + btnW / 2,
+               kChargeBtnY + kChargeBtnH + 12);
+  d.setTextDatum(textdatum_t::top_left);
   markDirty();
 }
 
@@ -2286,11 +2341,11 @@ void drawFileNameRow(lgfx::LovyanGFX& d, int idx, int y, int listX, int listW) {
 }
 
 void drawArrowUp(lgfx::LovyanGFX& d, int cx, int cy, uint16_t color) {
-  d.fillTriangle(cx, cy - 7, cx - 9, cy + 6, cx + 9, cy + 6, color);
+  d.fillTriangle(cx, cy - 14, cx - 16, cy + 12, cx + 16, cy + 12, color);
 }
 
 void drawArrowDown(lgfx::LovyanGFX& d, int cx, int cy, uint16_t color) {
-  d.fillTriangle(cx, cy + 7, cx - 9, cy - 6, cx + 9, cy - 6, color);
+  d.fillTriangle(cx, cy + 14, cx - 16, cy - 12, cx + 16, cy - 12, color);
 }
 
 void clampListWindow() {
@@ -2303,6 +2358,48 @@ void clampListWindow() {
   if (fileTop < 0) {
     fileTop = 0;
   }
+}
+
+void drawListArrowButtons(lgfx::LovyanGFX& d) {
+  constexpr uint16_t kBtnFace = 0x2945;
+  constexpr uint16_t kBtnDisabled = 0x14A3;
+  const int upY = listArrowUpY();
+  const int downY = listArrowDownY();
+  const bool atTop = (fileSel <= 0);
+  const bool atBottom = (fileCount > 0 && fileSel >= fileCount - 1);
+  d.fillRoundRect(kBtnX, upY, kBtnW, kListArrowH, 3, atTop ? kBtnDisabled : kBtnFace);
+  d.fillRoundRect(kBtnX, downY, kBtnW, kListArrowH, 3, atBottom ? kBtnDisabled : kBtnFace);
+  drawArrowUp(d, kBtnX + kBtnW / 2, upY + kListArrowH / 2, atTop ? kDim : kText);
+  drawArrowDown(d, kBtnX + kBtnW / 2, downY + kListArrowH / 2, atBottom ? kDim : kText);
+}
+
+// Fast path for up/down: repaint only the rows that changed (no SD rescan,
+// no full-tab clear). Then flush the soft-rotate present in one shot.
+void refreshListSelection(int oldSel, int oldTop) {
+  auto& d = draw();
+  d.setFont(&fonts::Font2);
+  if (fileTop != oldTop) {
+    d.fillRect(kListX, kListTop, kListW, kListRows * kListRowH, kPanel);
+    for (int i = 0; i < kListRows; ++i) {
+      const int idx = fileTop + i;
+      if (idx >= fileCount) {
+        break;
+      }
+      drawFileNameRow(d, idx, kListTop + i * kListRowH, kListX, kListW);
+    }
+  } else {
+    auto paintIfVisible = [&](int idx) {
+      if (idx < fileTop || idx >= fileTop + kListRows || idx < 0 || idx >= fileCount) {
+        return;
+      }
+      drawFileNameRow(d, idx, kListTop + (idx - fileTop) * kListRowH, kListX, kListW);
+    };
+    paintIfVisible(oldSel);
+    paintIfVisible(fileSel);
+  }
+  drawListArrowButtons(d);
+  markDirty();
+  presentFull();
 }
 
 void drawListTab(bool images) {
@@ -2332,18 +2429,8 @@ void drawListTab(bool images) {
   clampListWindow();
 
   constexpr uint16_t kBtnFace = 0x2945;
-  constexpr uint16_t kBtnDisabled = 0x14A3;
-  const int upY = listArrowUpY();
-  const int downY = listArrowDownY();
   const int actY = listActY();
-
-  // Shared by Files and Images: grey arrows show whether more items exist.
-  const bool atTop = (fileSel <= 0);
-  const bool atBottom = (fileSel >= fileCount - 1);
-  d.fillRoundRect(kBtnX, upY, kBtnW, kListArrowH, 3, atTop ? kBtnDisabled : kBtnFace);
-  d.fillRoundRect(kBtnX, downY, kBtnW, kListArrowH, 3, atBottom ? kBtnDisabled : kBtnFace);
-  drawArrowUp(d, kBtnX + kBtnW / 2, upY + kListArrowH / 2, atTop ? kDim : kText);
-  drawArrowDown(d, kBtnX + kBtnW / 2, downY + kListArrowH / 2, atBottom ? kDim : kText);
+  drawListArrowButtons(d);
 
   if (images && deleteConfirm) {
     // Confirmation copy in the list area; Yes/No on the right.
@@ -2369,10 +2456,12 @@ void drawListTab(bool images) {
     d.fillRoundRect(kBtnX, actY - kHalf - 4, kBtnW, kHalf, 4, kRed);
     d.fillRoundRect(kBtnX, actY, kBtnW, kListActH, 4, kBtnFace);
     d.setFont(&fonts::Font2);
+    d.setTextDatum(textdatum_t::middle_center);
     d.setTextColor(kText, kRed);
-    d.drawString("Yes", kBtnX + 26, actY - kHalf + 4);
+    d.drawString("Yes", kBtnX + kBtnW / 2, actY - kHalf - 4 + kHalf / 2);
     d.setTextColor(kText, kBtnFace);
-    d.drawString("No", kBtnX + 30, actY + 5);
+    d.drawString("No", kBtnX + kBtnW / 2, actY + kListActH / 2);
+    d.setTextDatum(textdatum_t::top_left);
   } else {
     for (int i = 0; i < kListRows; ++i) {
       const int idx = fileTop + i;
@@ -2383,8 +2472,11 @@ void drawListTab(bool images) {
     }
 
     d.fillRoundRect(kBtnX, actY, kBtnW, kListActH, 4, images ? kRed : kGreen);
+    d.setFont(&fonts::Font2);
     d.setTextColor(images ? kText : kBlack, images ? kRed : kGreen);
-    d.drawString(images ? "Delete" : "Decode", kBtnX + (images ? 12 : 10), actY + 5);
+    d.setTextDatum(textdatum_t::middle_center);
+    d.drawString(images ? "Delete" : "Decode", kBtnX + kBtnW / 2, actY + kListActH / 2);
+    d.setTextDatum(textdatum_t::top_left);
   }
   if (fileError[0] && !(images && deleteConfirm)) {
     d.setFont(&fonts::Font0);
@@ -2431,13 +2523,14 @@ void drawDecodeChrome() {
       d.setTextColor(kText, kBg);
       d.drawString(toast[0] ? toast : "Done", 8, toastY + 4);
       toastPainted = true;
-      markDirty();
+      presentFull();
     }
   } else if (offline.running() && emitted == 0) {
     const int pct = static_cast<int>(offline.progress() * 100.f);
     const bool scanning = offline.scanning();
     if (pct != readPct || scanning != readWasScan) {
-      if (readPct < 0 || scanning != readWasScan) {
+      const bool labelChange = (readPct < 0 || scanning != readWasScan);
+      if (labelChange) {
         d.fillRect(0, 70, kScreenW, 130, kBlack);
         d.setFont(&fonts::Font2);
         d.setTextColor(kText, kBlack);
@@ -2454,7 +2547,13 @@ void drawDecodeChrome() {
       d.drawString(buf, 12, 140);
       readPct = pct;
       readWasScan = scanning;
-      markDirty();
+      // Full flush (throttled) — strip presents crawl on this panel.
+      static uint32_t chromeAt = 0;
+      const uint32_t now = millis();
+      if (labelChange || static_cast<uint32_t>(now - chromeAt) >= 250u) {
+        chromeAt = now;
+        presentFull();
+      }
     }
   }
 }
@@ -2463,15 +2562,24 @@ void moveListSel(int delta) {
   if (fileCount <= 0) {
     return;
   }
+  const int oldSel = fileSel;
+  const int oldTop = fileTop;
   fileSel += delta;
   if (fileSel < 0) {
     fileSel = 0;
   } else if (fileSel >= fileCount) {
     fileSel = fileCount - 1;
   }
+  const bool wasConfirm = deleteConfirm;
   deleteConfirm = false;
   clampListWindow();
-  settingsDrawn = false;
+  // Leaving delete-confirm still needs a full tab redraw. Otherwise update
+  // only the highlight — avoids SD rescan + slice-by-slice soft present.
+  if (wasConfirm || !settingsDrawn || fileSel == oldSel) {
+    settingsDrawn = false;
+    return;
+  }
+  refreshListSelection(oldSel, oldTop);
 }
 
 void confirmDeleteSelected() {
@@ -2795,7 +2903,7 @@ void showSplash() {
   d.setFont(&fonts::Font0);
   d.setTextColor(kText, kSplashBg);
   d.setTextDatum(textdatum_t::bottom_center);
-  d.drawString("FW 2026-11-07g", cx, kScreenH - 6);
+  d.drawString("FW 2026-11-08g", cx, kScreenH - 6);
 #endif
 
   d.setTextDatum(textdatum_t::top_left);
@@ -2941,17 +3049,14 @@ void uiLoop() {
   }
 
   if (offline.running()) {
-    // Burn several slices per UI tick while scanning/hunting; once lines are
-    // painting, one slice is enough so the queue can drain to the screen.
-    const int passes = (offline.scanning() || emitted == 0) ? 4 : 1;
+    // Scanning: several slices per tick. Once lines paint, column-present is
+    // cheap enough to decode a few lines per tick without a soft-rotate crawl.
+    const int passes = offline.scanning() ? 4 : 6;
     bool alive = true;
     for (int i = 0; i < passes && alive; ++i) {
       alive = offline.loop();
       while (pipelinePoll(ev)) {
         handleEvent(ev);
-      }
-      if (emitted > 0 && !offline.scanning()) {
-        break;
       }
     }
     if (!alive && screen == Screen::Decode && !holding) {
