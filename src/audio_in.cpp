@@ -521,4 +521,12 @@ bool audioInputHasLine() {
   return true;
 }
 
+void audioSetCaptureEnabled(bool) {
+  // CYD line-in ADC stays powered with the ESP32; standby only gates decode.
+}
+
+bool audioCaptureEnabled() {
+  return true;
+}
+
 #endif  // !BOARD_HASYOND35

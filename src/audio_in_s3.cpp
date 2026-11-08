@@ -32,6 +32,7 @@ uint32_t gHoldBucketAt = 0;
 volatile bool gMonitorEnabled = false;
 volatile int gMonitorVol = 50;
 volatile AudioInput gInput = AudioInput::Mic;
+volatile bool gCaptureEnabled = true;
 bool gMonitorArmed = false;
 bool gPaOn = false;
 
@@ -146,14 +147,24 @@ void es8311UnmuteDac() {
   es8311Write(0x00, 0x80);
 }
 
+void es8311MuteDac() {
+  // Soft-mute both DAC channels so an idle codec isn't driving the amp input.
+  es8311Write(0x31, 0x33);
+}
+
 void setPa(bool on) {
   if (on == gPaOn) {
     return;
   }
-  digitalWrite(kPinPaEnable, on ? LOW : HIGH);  // active low (SC8002B)
-  gPaOn = on;
   if (on) {
+    es8311UnmuteDac();
+    digitalWrite(kPinPaEnable, LOW);  // active low enable (SC8002B)
+    gPaOn = true;
     delay(8);  // amp ramp
+  } else {
+    digitalWrite(kPinPaEnable, HIGH);  // shutdown
+    gPaOn = false;
+    es8311MuteDac();
   }
 }
 
@@ -406,12 +417,14 @@ void audioBegin() {
   pins.data_in_num = kPinI2sDin;
   const esp_err_t pinErr = i2s_set_pin(I2S_NUM_0, &pins);
 
-  // Zero-fill a few frames so BCLK/WS/MCLK are running, then re-hit DAC regs.
+  // Zero-fill a few frames so BCLK/WS/MCLK are running. Keep DAC muted and PA
+  // shut until splash / monitor actually needs the speaker (saves battery).
   {
     int16_t z[128] = {};
     i2sWriteFrames(z, 64);
   }
-  es8311UnmuteDac();
+  es8311MuteDac();
+  setPa(false);
   Serial.printf("I2S codec rate %d install=%d pins=%d PA=GPIO%d active-low enable\n",
                 kAudioSampleRate, static_cast<int>(install), static_cast<int>(pinErr), kPinPaEnable);
 }
@@ -471,11 +484,42 @@ bool audioInputHasLine() {
   return false;
 }
 
+void audioSetCaptureEnabled(bool enabled) {
+  if (enabled == gCaptureEnabled) {
+    return;
+  }
+  gCaptureEnabled = enabled;
+  if (enabled) {
+    // Same bring-up path as es8311Begin — analog + PGA/ADC on.
+    es8311Write(0x0D, 0x01);
+    es8311Write(0x0E, 0x02);
+    es8311Write(0x00, 0x80);
+    Serial.println("AUD capture on (mic ADC up)");
+  } else {
+    // Drop PGA/ADC modulator and analog mic bias — biggest codec win.
+    es8311Write(0x0E, 0x00);
+    es8311Write(0x0D, 0x00);
+    portENTER_CRITICAL(&gMux);
+    gPeak = 0.f;
+    gHold = 0.f;
+    gRms = 0.f;
+    gHoldBucket = 0.f;
+    std::memset(gHoldHist, 0, sizeof(gHoldHist));
+    portEXIT_CRITICAL(&gMux);
+    Serial.println("AUD capture off (mic ADC down)");
+  }
+}
+
+bool audioCaptureEnabled() {
+  return gCaptureEnabled;
+}
+
 void audioTask(void*) {
   static int16_t i2sBuf[512];
   for (;;) {
     const AudioInput input = gInput;
-    const bool live = pipelineLive();
+    const bool capture = gCaptureEnabled;
+    const bool live = pipelineLive() && capture;
     SstvDecoder& decoder = pipelineDecoder();
     const uint32_t nowMs = millis();
 
@@ -488,6 +532,11 @@ void audioTask(void*) {
       continue;
     }
     const int frames = static_cast<int>(bytes / (sizeof(int16_t) * 2));
+    if (!capture) {
+      // Mic biased off — skip DSP; keep levels at zero for the UI.
+      publishLevels(0.f, 0.f, 0.f, false);
+      continue;
+    }
     for (int i = 0; i < frames; ++i) {
       // ES8311 is mono; slot can land on L or R depending on WS. Take the
       // louder of the two so a quiet/zero slot doesn't starve the meter.

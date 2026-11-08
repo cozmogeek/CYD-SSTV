@@ -23,7 +23,7 @@ void setup() {
   Serial.println();
   Serial.println("CYD-SSTV");
   // Bump when diagnosing "did flash take?" — also drawn on splash.
-  Serial.println("FW hosyond-2026-11-07b  battery damp");
+  Serial.println("FW hosyond-2026-11-07c  mute kills PA");
   Serial.println("serial ready — type f / s / x");
 
   WiFi.mode(WIFI_OFF);

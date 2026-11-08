@@ -35,5 +35,10 @@ AudioInput audioGetInput();
 bool audioInputHasMic();   // false on CYD
 bool audioInputHasLine();  // false on Hosyond (GPIO8 is battery sense)
 
+// Standby: power down mic ADC/PGA (Hosyond) so live capture draws less.
+// I2S keeps running so the codec stays stable; decoder is gated separately.
+void audioSetCaptureEnabled(bool enabled);
+bool audioCaptureEnabled();
+
 // Blocking Robot 36 VIS lead-in on the speaker (splash). volumePct 0–100.
 void audioPlayRobot36Intro(int volumePct);

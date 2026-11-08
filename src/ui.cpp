@@ -18,6 +18,11 @@
 #include <Preferences.h>
 #include "sstv_fs.hpp"
 
+#if defined(BOARD_HASYOND35)
+#include <driver/gpio.h>
+#include <esp_sleep.h>
+#endif
+
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -36,8 +41,8 @@ constexpr uint16_t kBlack = 0x0000;
 constexpr uint16_t kTeal = 0x07BB;   // brand accent
 constexpr uint16_t kGpsBlue = 0x241F;  // link up, no fix yet
 
-enum class Screen : uint8_t { Idle, Decode, Settings, View };
-enum class Tab : uint8_t { Images, Files, Audio, Options };
+enum class Screen : uint8_t { Idle, Decode, Settings, View, Charge };
+enum class Tab : uint8_t { Main, Images, Files, Options };
 
 LGFX tft;
 #if defined(BOARD_HASYOND35)
@@ -57,16 +62,37 @@ int gSstvFlip = 0;
 Screen screen = Screen::Idle;
 Tab tab = Tab::Images;
 
-// Folder tabs: Images | Files | Audio | Settings
+// CYD: top folder tabs. Hosyond: right rail (Main/Images/Files/Settings).
 constexpr int kTabY = 40;
 constexpr int kTabH = 28;
 constexpr int kTabSeam = kTabY + kTabH;
 constexpr int kTabW = 72;
 constexpr int kTabGap = 4;
 constexpr int kTabX0 = 6;
+#if defined(BOARD_HASYOND35)
 constexpr int kTabCount = 4;
-const Tab kTabs[kTabCount] = {Tab::Images, Tab::Files, Tab::Audio, Tab::Options};
-const char* kTabLabels[kTabCount] = {"Images", "Files", "Audio", "Settings"};
+const Tab kTabs[kTabCount] = {Tab::Main, Tab::Images, Tab::Files, Tab::Options};
+const char* kTabLabels[kTabCount] = {"Capture", "Images", "Files", "Settings"};
+#else
+constexpr int kTabCount = 3;
+const Tab kTabs[kTabCount] = {Tab::Images, Tab::Files, Tab::Options};
+const char* kTabLabels[kTabCount] = {"Images", "Files", "Settings"};
+#endif
+
+#if defined(BOARD_HASYOND35)
+// ~10 mm squares on the 3.5" panel — comfortable finger targets.
+constexpr int kRailW = 68;
+constexpr int kRailBtn = 54;
+constexpr int kRailBattH = 52;  // battery sits above the tab stack
+constexpr int kTopBarH = 40;
+inline int contentW() { return kScreenW - kRailW; }
+inline int railX() { return kScreenW - kRailW; }
+#else
+constexpr int kRailW = 0;
+constexpr int kTopBarH = 36;
+inline int contentW() { return kScreenW; }
+inline int railX() { return kScreenW; }
+#endif
 
 int tabIndexOf(Tab t) {
   for (int i = 0; i < kTabCount; ++i) {
@@ -86,6 +112,33 @@ Tab tabAtX(int x) {
   }
   return tab;
 }
+
+#if defined(BOARD_HASYOND35)
+int railBtnY(int index) {
+  // Four squares under the battery strip with even gaps.
+  const int top = kRailBattH;
+  const int span = kScreenH - top - 8 - kTabCount * kRailBtn;
+  const int gap = span / (kTabCount + 1);
+  return top + gap + index * (kRailBtn + gap);
+}
+
+bool railBattHit(int x, int y) {
+  return x >= railX() && y >= 0 && y < kRailBattH;
+}
+
+Tab railTabAt(int x, int y) {
+  if (x < railX() || y < kRailBattH) {
+    return Tab::Main;  // caller checks rail / batt first
+  }
+  for (int i = 0; i < kTabCount; ++i) {
+    const int by = railBtnY(i);
+    if (y >= by && y < by + kRailBtn) {
+      return kTabs[i];
+    }
+  }
+  return Tab::Main;
+}
+#endif
 bool idleDrawn = false;
 bool settingsDrawn = false;
 bool wasDown = false;
@@ -132,11 +185,17 @@ uint32_t listArrowNextAt = 0;
 int listArrowRepeats = 0;
 
 constexpr int kListX = 8;
+constexpr int kBtnW = 82;
+#if defined(BOARD_HASYOND35)
+// List fills the area left of the right rail.
+constexpr int kBtnX = kScreenW - kRailW - 8 - kBtnW;
+constexpr int kListW = kBtnX - kListX - 8;
+constexpr int kListTop = 44;  // under top bar; no folder tabs
+#else
 constexpr int kListW = 214;
 constexpr int kBtnX = 230;
-constexpr int kBtnW = 82;
-// Fill from just below the tab seam to the bottom of the panel.
 constexpr int kListTop = 72;
+#endif
 constexpr int kListRowH = 20;
 constexpr int kListRows = (kScreenH - kListTop - 4) / kListRowH;
 constexpr int kListArrowH = 28;
@@ -167,37 +226,68 @@ int fileSel = 0;
 int fileTop = 0;
 char fileError[48] = {0};
 
-int16_t scopeMin[kScopeColumns];
-int16_t scopeMax[kScopeColumns];
-
 struct MeterMark {
   int fill = -1;
   int hold = -1;
 };
 
 MeterMark idleMeter;
-MeterMark audioMeter;
 int idlePct = -1;
 int idleHoldPct = -1;
 bool idleClip = false;
 bool idleSdReady = false;
 int idleGpsDrawn = -1;  // -1 unknown; 0 none / 1 link / 2 fix
 int idleBattDrawn = -1;  // -1 unknown; else percent 0–100, or -2 absent
+int idleBattMvDrawn = -1;  // millivolts when showing voltage; -1 unknown
+bool battShowVolts = false;
+#if defined(BOARD_HASYOND35)
+bool idleMuted = true;  // amp off by default — battery pillow
+bool idleCapture = false;  // Standby until the user flips to Capture
+#else
 bool idleMuted = false;
+bool idleCapture = true;
+#endif
 int idleVolume = 55;  // 0–100; amp is hot, default mid
+int idleBrightness = 45;  // 0–100 backlight; full is for outdoors
 bool idleVolDragging = false;
+bool idleBlDragging = false;
 int idleVolDrawn = -1;
+int idleBlDrawn = -1;
 bool idleMuteDrawn = true;
+bool idleCaptureDrawn = true;
 AudioInput idleInput = AudioInput::Mic;  // Hosyond default; CYD forces Line
 bool idleInputDrawnMic = true;
 bool savePngAlso = false;
+bool chargeSavedCapture = false;
+bool chargeAwaitLift = false;
 Preferences idlePrefs;
+
+void applyBrightness() {
+  int b = 12 + (idleBrightness * 243) / 100;  // keep a usable minimum
+  if (b < 12) {
+    b = 12;
+  }
+  if (b > 255) {
+    b = 255;
+  }
+  tft.setBrightness(static_cast<uint8_t>(b));
+}
+
+void applyCaptureMode();
 
 void loadIdleAudioPrefs() {
   if (!idlePrefs.begin("cydsstv", true)) {
     return;
   }
+#if defined(BOARD_HASYOND35)
+  idleMuted = idlePrefs.getBool("mute", true);
+  idleCapture = idlePrefs.getBool("capture", false);
+  idleBrightness = idlePrefs.getInt("bl", 45);
+#else
   idleMuted = idlePrefs.getBool("mute", false);
+  idleCapture = idlePrefs.getBool("capture", true);
+  idleBrightness = idlePrefs.getInt("bl", 70);
+#endif
   idleVolume = idlePrefs.getInt("vol", 55);
   savePngAlso = idlePrefs.getBool("savePng", false);
   const int in = idlePrefs.getInt("input", audioInputHasMic() ? 0 : 1);
@@ -207,6 +297,12 @@ void loadIdleAudioPrefs() {
   }
   if (idleVolume > 100) {
     idleVolume = 100;
+  }
+  if (idleBrightness < 0) {
+    idleBrightness = 0;
+  }
+  if (idleBrightness > 100) {
+    idleBrightness = 100;
   }
   if (audioInputHasMic() && audioInputHasLine()) {
     idleInput = (in == 1) ? AudioInput::Line : AudioInput::Mic;
@@ -226,11 +322,10 @@ void saveIdleAudioPrefs() {
   idlePrefs.putInt("vol", idleVolume);
   idlePrefs.putBool("savePng", savePngAlso);
   idlePrefs.putInt("input", idleInput == AudioInput::Line ? 1 : 0);
+  idlePrefs.putBool("capture", idleCapture);
+  idlePrefs.putInt("bl", idleBrightness);
   idlePrefs.end();
 }
-int audioPct = -1;
-bool audioClip = false;
-uint32_t waveAt = 0;
 
 lgfx::LovyanGFX& draw() {
 #if defined(BOARD_HASYOND35)
@@ -372,14 +467,23 @@ void canvasPushRgb565Line(int y, const uint16_t* native565, int count) {
 #endif
 
 void enterIdle();
-void enterSettings();
+void enterSettings(Tab start = Tab::Options);
+void switchSettingsTab(Tab next);
+void enterChargeMode();
+void leaveChargeMode();
+#if defined(BOARD_HASYOND35)
+void selectRailTab(Tab next);
+void toggleBattDisplay();
+#endif
 void leaveImageView();
 void showSplash();
 
 void handleSerialChar(char c) {
   if (c == 's' || c == 'S') {
     Serial.println("key:s");
-    if (screen == Screen::Settings) {
+    if (screen == Screen::Charge) {
+      leaveChargeMode();
+    } else if (screen == Screen::Settings) {
       enterIdle();
     } else if (screen == Screen::Idle) {
       enterSettings();
@@ -468,32 +572,32 @@ bool takeTap(int& x, int& y) {
   return tap;
 }
 
-void drawGear(int cx, int cy, uint16_t color) {
+void drawGear(int cx, int cy, uint16_t color, float outer = 12.f) {
   auto& d = draw();
   // Cog: solid hub + rectangular teeth around the rim (not a ship wheel).
   constexpr int kTeeth = 8;
-  constexpr float kOuter = 12.f;
-  constexpr float kInner = 8.f;
+  const float inner = outer * (8.f / 12.f);
   constexpr float kToothW = 0.22f;  // half-width of each tooth in radians
-  d.fillCircle(cx, cy, static_cast<int>(kInner), color);
+  const int hole = static_cast<int>(outer * (4.f / 12.f) + 0.5f);
+  d.fillCircle(cx, cy, static_cast<int>(inner + 0.5f), color);
   for (int i = 0; i < kTeeth; ++i) {
     const float a = i * (6.2831853f / kTeeth);
     const float c0 = cosf(a - kToothW);
     const float s0 = sinf(a - kToothW);
     const float c1 = cosf(a + kToothW);
     const float s1 = sinf(a + kToothW);
-    const int x0 = cx + static_cast<int>(c0 * kInner);
-    const int y0 = cy + static_cast<int>(s0 * kInner);
-    const int x1 = cx + static_cast<int>(c1 * kInner);
-    const int y1 = cy + static_cast<int>(s1 * kInner);
-    const int x2 = cx + static_cast<int>(c1 * kOuter);
-    const int y2 = cy + static_cast<int>(s1 * kOuter);
-    const int x3 = cx + static_cast<int>(c0 * kOuter);
-    const int y3 = cy + static_cast<int>(s0 * kOuter);
+    const int x0 = cx + static_cast<int>(c0 * inner);
+    const int y0 = cy + static_cast<int>(s0 * inner);
+    const int x1 = cx + static_cast<int>(c1 * inner);
+    const int y1 = cy + static_cast<int>(s1 * inner);
+    const int x2 = cx + static_cast<int>(c1 * outer);
+    const int y2 = cy + static_cast<int>(s1 * outer);
+    const int x3 = cx + static_cast<int>(c0 * outer);
+    const int y3 = cy + static_cast<int>(s0 * outer);
     d.fillTriangle(x0, y0, x1, y1, x2, y2, color);
     d.fillTriangle(x0, y0, x2, y2, x3, y3, color);
   }
-  d.fillCircle(cx, cy, 4, kBg);
+  d.fillCircle(cx, cy, hole > 0 ? hole : 1, kBg);
 }
 
 // Compact microSD silhouette (body + bevel + contact notches).
@@ -568,46 +672,169 @@ uint16_t gpsUiColor(int state) {
   return kRed;
 }
 
-// Top-right status: [batt %] [GPS sat] [SD?] [gear]. Gear always at the end.
+#if defined(BOARD_HASYOND35)
+// Large rail glyphs (~36 px) centered on the square hit target.
+void drawMicIcon(int cx, int cy, uint16_t color) {
+  auto& d = draw();
+  // Solid capsule mic + yoke + stand + base.
+  d.fillRoundRect(cx - 7, cy - 14, 14, 18, 7, color);
+  d.fillRect(cx - 12, cy - 2, 3, 10, color);
+  d.fillRect(cx + 9, cy - 2, 3, 10, color);
+  d.fillRect(cx - 12, cy + 6, 24, 3, color);
+  d.fillRect(cx - 1, cy + 9, 3, 7, color);
+  d.fillRect(cx - 9, cy + 15, 18, 3, color);
+}
+
+void drawImageIcon(int cx, int cy, uint16_t color) {
+  auto& d = draw();
+  constexpr int kW = 34;
+  constexpr int kH = 26;
+  const int x0 = cx - kW / 2;
+  const int y0 = cy - kH / 2;
+  d.drawRoundRect(x0, y0, kW, kH, 3, color);
+  d.drawRoundRect(x0 + 1, y0 + 1, kW - 2, kH - 2, 2, color);
+  d.fillTriangle(cx - 10, cy + 8, cx - 2, cy - 4, cx + 6, cy + 8, color);
+  d.fillCircle(cx + 9, cy - 4, 4, color);
+}
+
+void drawMusicFolderIcon(int cx, int cy, uint16_t color, uint16_t note) {
+  auto& d = draw();
+  constexpr int kW = 34;
+  constexpr int kH = 24;
+  const int x0 = cx - kW / 2;
+  const int y0 = cy - kH / 2 + 2;
+  // Solid folder.
+  d.fillRect(x0, y0, kW, kH - 4, color);
+  d.fillRect(x0, y0 - 6, 14, 6, color);
+  // Solid contrasting music note on top of the folder.
+  const int nx = cx + 2;
+  const int ny = cy + 5;
+  d.fillCircle(nx, ny, 5, note);
+  d.fillRect(nx + 3, ny - 15, 4, 17, note);
+  d.fillTriangle(nx + 7, ny - 15, nx + 15, ny - 10, nx + 7, ny - 7, note);
+}
+
+void drawRailBattery(bool force) {
+  auto& d = draw();
+  const bool have = batteryAvailable();
+  const int pct = have ? batteryPercent() : -2;
+  const int mv = have ? static_cast<int>(batteryVolts() * 100.f + 0.5f) : -1;
+  if (!force && pct == idleBattDrawn && mv == idleBattMvDrawn) {
+    return;
+  }
+  d.fillRect(railX(), 0, kRailW, kRailBattH, kBlack);
+  if (have && pct >= 0) {
+    const uint16_t col = battUiColor(pct);
+    const int cx = railX() + kRailW / 2;
+    drawBattIcon(cx, 14, pct, col, col);
+    char buf[12];
+    if (battShowVolts) {
+      std::snprintf(buf, sizeof(buf), "%d.%02dV", mv / 100, mv % 100);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%d%%", pct);
+    }
+    d.setFont(&fonts::Font0);
+    d.setTextColor(col, kBlack);
+    d.setTextDatum(textdatum_t::middle_center);
+    d.drawString(buf, cx, 36);
+    d.setTextDatum(textdatum_t::top_left);
+  }
+  idleBattDrawn = pct;
+  idleBattMvDrawn = mv;
+  markDirty();
+}
+
+void drawSideRail(Tab active) {
+  auto& d = draw();
+  d.fillRect(railX(), 0, kRailW, kScreenH, kBlack);
+  idleBattDrawn = -1;
+  idleBattMvDrawn = -1;
+  drawRailBattery(true);
+  for (int i = 0; i < kTabCount; ++i) {
+    const int bx = railX() + (kRailW - kRailBtn) / 2;
+    const int by = railBtnY(i);
+    const bool on = kTabs[i] == active;
+    const uint16_t face = on ? kTeal : 0x2104;
+    d.fillRoundRect(bx, by, kRailBtn, kRailBtn, 8, face);
+    d.drawRoundRect(bx, by, kRailBtn, kRailBtn, 8, on ? kCyan : 0x39C7);
+    const int cx = bx + kRailBtn / 2;
+    const int cy = by + kRailBtn / 2;
+    const uint16_t ic = on ? kBlack : kText;
+    if (kTabs[i] == Tab::Main) {
+      drawMicIcon(cx, cy, ic);
+    } else if (kTabs[i] == Tab::Images) {
+      drawImageIcon(cx, cy, ic);
+    } else if (kTabs[i] == Tab::Files) {
+      // Folder in icon color; solid contrasting note (not an outline).
+      drawMusicFolderIcon(cx, cy, ic, on ? face : kCyan);
+    } else {
+      drawGear(cx, cy, ic, 15.f);
+      d.fillCircle(cx, cy, 5, face);
+    }
+  }
+}
+
+void toggleBattDisplay() {
+  if (!batteryAvailable()) {
+    return;
+  }
+  battShowVolts = !battShowVolts;
+  idleBattDrawn = -1;
+  idleBattMvDrawn = -1;
+  drawRailBattery(true);
+}
+#endif
+
+// Hosyond content top: [GPS][SD] … brand. Battery lives in the rail.
+// CYD: status + gear on the right.
 void drawIdleHeaderIcons(bool force) {
   auto& d = draw();
-  constexpr int kGearX = kScreenW - 20;
-  constexpr int kGearY = 20;
-  constexpr int kSdX = kScreenW - 48;
-  constexpr int kGpsX = kScreenW - 76;
-  constexpr int kBattIconX = kScreenW - 118;
-  constexpr int kBattPctX = kScreenW - 152;
-  constexpr int kIconY = 20;
-
   const bool sd = storageReady();
   const int gps = gpsUiState();
+#if defined(BOARD_HASYOND35)
+  if (!force && sd == idleSdReady && gps == idleGpsDrawn) {
+    drawRailBattery(false);
+    return;
+  }
+#else
   const int batt = batteryAvailable() ? batteryPercent() : -2;
   if (!force && sd == idleSdReady && gps == idleGpsDrawn && batt == idleBattDrawn) {
     return;
   }
+#endif
 
-  // Clear the strip covering batt + gps + sd.
-  d.fillRect(kScreenW - 168, 4, 144, 34, kBg);
-  if (batt >= 0) {
-    const uint16_t col = battUiColor(batt);
-    drawBattIcon(kBattIconX, kIconY, batt, col, col);
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "%d%%", batt);
-    d.setFont(&fonts::Font0);
-    d.setTextColor(col, kBg);
-    d.setTextDatum(textdatum_t::middle_right);
-    d.drawString(buf, kBattIconX - 12, kIconY);
-    d.setTextDatum(textdatum_t::top_left);
-    (void)kBattPctX;
+#if defined(BOARD_HASYOND35)
+  constexpr int kIconY = 20;
+  d.fillRect(0, 0, contentW(), kTopBarH, kBg);
+  drawSatIcon(22, kIconY, gpsUiColor(gps));
+  if (sd) {
+    drawSdIcon(50, kIconY, kText);
   }
+  d.setFont(&fonts::Font2);
+  d.setTextColor(kTeal, kBg);
+  d.setTextDatum(textdatum_t::middle_center);
+  d.drawString("CYD SSTV", contentW() / 2, 12);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kBg);
+  d.drawString("by KM7DOS", contentW() / 2, 28);
+  d.setTextDatum(textdatum_t::top_left);
+  drawRailBattery(force);
+#else
+  constexpr int kGearX = kScreenW - 20;
+  constexpr int kGearY = 20;
+  constexpr int kSdX = kScreenW - 48;
+  constexpr int kGpsX = kScreenW - 76;
+  constexpr int kIconY = 20;
+  d.fillRect(kScreenW - 96, 4, 72, 34, kBg);
   drawSatIcon(kGpsX, kIconY, gpsUiColor(gps));
   if (sd) {
     drawSdIcon(kSdX, kIconY, kText);
   }
   drawGear(kGearX, kGearY, kText);
+  idleBattDrawn = batt;
+#endif
   idleSdReady = sd;
   idleGpsDrawn = gps;
-  idleBattDrawn = batt;
   markDirty();
 }
 
@@ -706,50 +933,6 @@ void drawMeter(int x, int y, int w, int h, float level, float holdLevel, MeterMa
   markDirty();
 }
 
-template <typename Device>
-void strokeWaveform(Device& dst, int ox, int oy, int w, int h) {
-  dst.fillRect(ox, oy, w, h, kBlack);
-  dst.drawRect(ox, oy, w, h, kDim);
-  int peak = 250;
-  for (int i = 0; i < kScopeColumns; ++i) {
-    const int a = scopeMin[i] < 0 ? -scopeMin[i] : scopeMin[i];
-    const int b = scopeMax[i] < 0 ? -scopeMax[i] : scopeMax[i];
-    if (a > peak) {
-      peak = a;
-    }
-    if (b > peak) {
-      peak = b;
-    }
-  }
-  const int mid = oy + h / 2;
-  dst.drawFastHLine(ox + 1, mid, w - 2, 0x2104);
-  const int scale = (h / 2) - 3;
-  for (int px = 1; px < w - 1; ++px) {
-    const int col = px * (kScopeColumns - 1) / (w - 2);
-    int top = mid - static_cast<int>(scopeMax[col]) * scale / peak;
-    int bot = mid - static_cast<int>(scopeMin[col]) * scale / peak;
-    if (top > bot) {
-      const int swap = top;
-      top = bot;
-      bot = swap;
-    }
-    if (top < oy + 1) {
-      top = oy + 1;
-    }
-    if (bot > oy + h - 2) {
-      bot = oy + h - 2;
-    }
-    if (bot >= top) {
-      dst.drawFastVLine(ox + px, top, bot - top + 1, kGreen);
-    }
-  }
-}
-
-void drawWaveform(int x, int y, int w, int h) {
-  audioCopyScope(scopeMin, scopeMax);
-  strokeWaveform(draw(), x, y, w, h);
-}
-
 void gpsLine(char* out, size_t n) {
   int year, month, day, hour, minute, second;
   if (gpsClock(year, month, day, hour, minute, second)) {
@@ -803,33 +986,140 @@ void settleImage(bool allowSave) {
 }
 
 void applyIdleMonitor() {
-  // Live decode keeps the speaker up so the operator can aim the antenna by ear.
-  // Offline file decode and menus stay muted. Mic mode never monitors (feedback).
+  // Mute always kills the PA (and DAC). Live line-in decode can monitor when
+  // unmuted so you can aim by ear; mic never monitors (feedback).
+  if (idleMuted || !idleCapture) {
+    audioSetMonitor(false, 0);
+    return;
+  }
   const bool liveListen =
       screen == Screen::Idle || (screen == Screen::Decode && !cameFromFile && !offline.running());
   const bool lineIn = audioGetInput() == AudioInput::Line;
-  audioSetMonitor(liveListen && lineIn && !idleMuted, idleVolume);
+  audioSetMonitor(liveListen && lineIn, idleVolume);
+}
+
+void applyCaptureMode() {
+  audioSetCaptureEnabled(idleCapture);
+  const bool live = (screen == Screen::Idle && idleCapture) ||
+                    (screen == Screen::Decode && !cameFromFile && !offline.running() && idleCapture);
+  pipelineSetLive(live);
+  if (screen == Screen::Idle && !idleCapture) {
+    pipelineDecoder().reset();
+  }
+  applyIdleMonitor();
+}
+
+void enterChargeMode() {
+  chargeSavedCapture = idleCapture;
+  idleCapture = false;
+  screen = Screen::Charge;
+  holding = false;
+  idleDrawn = false;
+  settingsDrawn = false;
+  idleVolDragging = false;
+  idleBlDragging = false;
+  listTouching = false;
+  armTouchSuppress();
+  pipelineDecoder().reset();
+  pipelineSetLive(false);
+  audioSetCaptureEnabled(false);
+  audioSetMonitor(false, 0);
+  applyIdleMonitor();
+
+  auto& d = draw();
+  d.fillScreen(kBlack);
+  d.setFont(&fonts::Font2);
+  d.setTextColor(kDim, kBlack);
+  d.setTextDatum(textdatum_t::middle_center);
+  d.drawString("Charging mode", contentW() / 2, kScreenH / 2 - 14);
+  d.setFont(&fonts::Font0);
+  d.drawString("Tap screen to wake", contentW() / 2, kScreenH / 2 + 12);
+  d.setTextDatum(textdatum_t::top_left);
+  markDirty();
+  present(true);
+  // Brief dim so the hint is readable, then kill the backlight.
+  tft.setBrightness(36);
+  delay(1100);
+  tft.setBrightness(0);
+
+  chargeAwaitLift = true;
+#if defined(BOARD_HASYOND35)
+  pinMode(kPinTpIrq, INPUT);
+#endif
+  Serial.println("UI charging mode — tap to wake");
+}
+
+void leaveChargeMode() {
+  idleCapture = chargeSavedCapture;
+  chargeAwaitLift = false;
+  applyBrightness();
+  enterIdle();
+  Serial.println("UI left charging mode");
+}
+
+void pollChargeMode() {
+  uint16_t tx = 0;
+  uint16_t ty = 0;
+  const bool down = readTouch(tx, ty);
+  (void)touchSuppressed(down);  // clear entry-finger suppress
+
+  // Ignore the finger that pressed the button until it lifts.
+  if (chargeAwaitLift) {
+    if (!down) {
+      chargeAwaitLift = false;
+      wasDown = false;
+    }
+#if defined(BOARD_HASYOND35)
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    esp_sleep_enable_timer_wakeup(100000);  // 100 ms
+    esp_light_sleep_start();
+#else
+    delay(40);
+#endif
+    return;
+  }
+
+  if (down) {
+    leaveChargeMode();
+    return;
+  }
+
+#if defined(BOARD_HASYOND35)
+  // Light sleep until touch IRQ asserts or a short timer.
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(kPinTpIrq), GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(1000000);  // 1 s — battery poll cadence
+  esp_light_sleep_start();
+#else
+  delay(50);
+#endif
 }
 
 void enterIdle() {
   screen = Screen::Idle;
+  tab = Tab::Main;
   holding = false;
   settleImage(false);
   idleDrawn = false;
   settingsDrawn = false;
   idleVolDragging = false;
+  idleBlDragging = false;
   listTouching = false;
   listMoved = false;
   armTouchSuppress();
   pipelineDecoder().reset();
-  pipelineSetLive(true);
-  applyIdleMonitor();
+  applyCaptureMode();
   markDirty();
 }
 
-void enterSettings() {
+void enterSettings(Tab start) {
+  if (start == Tab::Main) {
+    enterIdle();
+    return;
+  }
   screen = Screen::Settings;
-  tab = Tab::Images;
+  tab = start;
   holding = false;
   settleImage(false);
   toastUntil = 0;
@@ -851,6 +1141,33 @@ void enterSettings() {
   }
   markDirty();
 }
+
+void switchSettingsTab(Tab next) {
+  if (next == Tab::Main) {
+    if (screen != Screen::Idle) {
+      enterIdle();
+    }
+    return;
+  }
+  if (screen != Screen::Settings) {
+    enterSettings(next);
+    return;
+  }
+  if (next == tab) {
+    return;
+  }
+  tab = next;
+  fileError[0] = 0;
+  deleteConfirm = false;
+  settingsDrawn = false;
+  markDirty();
+}
+
+#if defined(BOARD_HASYOND35)
+void selectRailTab(Tab next) {
+  switchSettingsTab(next);
+}
+#endif
 
 void enterDecode(bool fromFile) {
   screen = Screen::Decode;
@@ -1036,123 +1353,128 @@ void handleEvent(const PipeEvent& ev) {
   }
 }
 
-// Idle monitor controls (fit 320x240 landscape and taller portrait).
-constexpr int kMuteX = 12;
-constexpr int kMuteY = 196;
-constexpr int kMuteBox = 18;
-constexpr int kVolX = 100;
-constexpr int kVolY = 198;
+// Main-screen meter + backlight + Standby/Capture. Mute/Vol live in Settings.
+#if defined(BOARD_HASYOND35)
+constexpr int kMeterW = kScreenW - kRailW - 32;
+constexpr int kBlX = 56;
+constexpr int kBlY = 200;
+constexpr int kBlW = kScreenW - kRailW - kBlX - 16;
+constexpr int kModeY = 268;
+#else
+constexpr int kMeterW = kScreenW - 32;
+constexpr int kBlX = 56;
+constexpr int kBlY = 168;
+constexpr int kBlW = kScreenW - kBlX - 16;
+constexpr int kModeY = 204;
+#endif
+constexpr int kBlH = 22;
+constexpr int kModeW = 72;
+constexpr int kModeH = 28;
+constexpr int kModeKnob = 24;
+inline int modeTrackX() { return (contentW() - kModeW) / 2; }
+
+// Settings Options: mute / volume (and Mic/Line when both exist).
+constexpr int kMuteX = 16;
+constexpr int kMuteY = 148;
+constexpr int kMuteBox = 22;
+constexpr int kVolX = 110;
+constexpr int kVolY = 150;
+constexpr int kChargeBtnY = 230;
+constexpr int kChargeBtnH = 36;
+#if defined(BOARD_HASYOND35)
+constexpr int kVolW = kScreenW - kRailW - kVolX - 16;
+#else
 constexpr int kVolW = kScreenW - kVolX - 16;
+#endif
 constexpr int kVolH = 22;
-// Mic / Line lightswitch (Hosyond). Sits above the mute row.
-constexpr int kInSwX = 12;
-constexpr int kInSwY = 168;
+constexpr int kInSwX = 16;
+constexpr int kInSwY = 130;
 constexpr int kInSwW = 56;
 constexpr int kInSwH = 22;
 constexpr int kInSwKnob = 18;
 
-void drawIdleInputSwitch(bool force) {
-  if (!audioInputHasMic() || !audioInputHasLine()) {
-    return;
-  }
-  const bool mic = idleInput == AudioInput::Mic;
-  if (!force && idleInputDrawnMic == mic) {
+void drawCaptureModeSwitch(bool force) {
+  if (!force && idleCaptureDrawn == idleCapture) {
     return;
   }
   auto& d = draw();
-  d.fillRect(kInSwX, kInSwY - 2, 140, kInSwH + 6, kBg);
+  const int tx = modeTrackX();
+  d.fillRect(tx - 70, kModeY - 4, kModeW + 140, kModeH + 8, kBg);
   d.setFont(&fonts::Font0);
-  d.setTextColor(kDim, kBg);
-  d.drawString("Mic", kInSwX, kInSwY - 12);
-  d.drawString("Line", kInSwX + kInSwW + 8, kInSwY - 12);
-  // Track
-  d.fillRoundRect(kInSwX, kInSwY, kInSwW, kInSwH, kInSwH / 2, mic ? kTeal : kCyan);
-  d.drawRoundRect(kInSwX, kInSwY, kInSwW, kInSwH, kInSwH / 2, kText);
-  // Knob: left = Mic, right = Line
-  const int knobX = mic ? (kInSwX + 2) : (kInSwX + kInSwW - kInSwKnob - 2);
-  d.fillRoundRect(knobX, kInSwY + 2, kInSwKnob, kInSwH - 4, (kInSwH - 4) / 2, kText);
-  d.setTextColor(kDim, kBg);
-  d.drawString(mic ? "speaker off" : "monitor on", kInSwX + kInSwW + 10, kInSwY + 6);
-  idleInputDrawnMic = mic;
+  d.setTextColor(idleCapture ? kDim : kText, kBg);
+  d.setTextDatum(textdatum_t::middle_right);
+  d.drawString("Standby", tx - 8, kModeY + kModeH / 2);
+  d.setTextColor(idleCapture ? kText : kDim, kBg);
+  d.setTextDatum(textdatum_t::middle_left);
+  d.drawString("Capture", tx + kModeW + 8, kModeY + kModeH / 2);
+  d.setTextDatum(textdatum_t::top_left);
+  d.fillRoundRect(tx, kModeY, kModeW, kModeH, kModeH / 2, idleCapture ? kTeal : 0x2945);
+  d.drawRoundRect(tx, kModeY, kModeW, kModeH, kModeH / 2, kText);
+  const int knobX = idleCapture ? (tx + kModeW - kModeKnob - 2) : (tx + 2);
+  d.fillRoundRect(knobX, kModeY + 2, kModeKnob, kModeH - 4, (kModeH - 4) / 2, kText);
+  idleCaptureDrawn = idleCapture;
   markDirty();
 }
 
-void drawIdleMuteVolume(bool force) {
+void drawBacklightSlider(bool force) {
+  if (!force && idleBlDrawn == idleBrightness) {
+    return;
+  }
   auto& d = draw();
-  drawIdleInputSwitch(force);
-  const bool speakerLive = audioInputHasLine() && idleInput == AudioInput::Line;
-  if (force || idleMuteDrawn != idleMuted) {
-    d.fillRect(kMuteX, kMuteY - 2, 84, kMuteBox + 6, kBg);
-    d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, speakerLive ? kText : kDim);
-    if (idleMuted) {
-      d.fillRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, speakerLive ? kText : kDim);
-    }
-    d.setFont(&fonts::Font0);
-    d.setTextColor(speakerLive ? kText : kDim, kBg);
-    d.drawString("Mute", kMuteX + kMuteBox + 6, kMuteY + 4);
-    idleMuteDrawn = idleMuted;
-    markDirty();
+  d.fillRect(kBlX - 44, kBlY - 14, kBlW + 56, kBlH + 20, kBg);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kBg);
+  d.drawString("Light", kBlX - 40, kBlY + 4);
+  d.drawRoundRect(kBlX, kBlY, kBlW, kBlH, 3, kDim);
+  const int fill = (idleBrightness * (kBlW - 4)) / 100;
+  if (fill > 0) {
+    d.fillRoundRect(kBlX + 2, kBlY + 2, fill, kBlH - 4, 2, kCyan);
   }
-  if (force || idleVolDrawn != idleVolume) {
-    d.fillRect(kVolX - 40, kVolY - 14, kVolW + 48, kVolH + 20, kBg);
-    d.setFont(&fonts::Font0);
-    d.setTextColor(kDim, kBg);
-    d.drawString("Vol", kVolX - 28, kVolY + 4);
-    d.drawRoundRect(kVolX, kVolY, kVolW, kVolH, 3, kDim);
-    const int fill = (idleVolume * (kVolW - 4)) / 100;
-    if (fill > 0) {
-      const bool hot = speakerLive && !idleMuted;
-      d.fillRoundRect(kVolX + 2, kVolY + 2, fill, kVolH - 4, 2, hot ? kCyan : kDim);
-    }
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "%d", idleVolume);
-    d.setTextColor(kText, kBg);
-    d.drawString(buf, kVolX + kVolW - 22, kVolY - 12);
-    idleVolDrawn = idleVolume;
-    markDirty();
-  }
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%d", idleBrightness);
+  d.setTextColor(kText, kBg);
+  d.drawString(buf, kBlX + kBlW - 22, kBlY - 12);
+  idleBlDrawn = idleBrightness;
+  markDirty();
 }
 
 void drawIdle(bool full) {
   auto& d = draw();
   if (full) {
     d.fillScreen(kBg);
+#if !defined(BOARD_HASYOND35)
     d.setFont(&fonts::Font2);
     d.setTextColor(kTeal, kBg);
     d.drawString("CYD SSTV", 12, 6);
     d.setFont(&fonts::Font0);
     d.drawString("by KM7DOS", 12, 28);
+#endif
     idleSdReady = !storageReady();  // force icon redraw
     idleGpsDrawn = -1;
     idleBattDrawn = -1;
     drawIdleHeaderIcons(true);
+#if defined(BOARD_HASYOND35)
+    drawSideRail(Tab::Main);
+#endif
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
-    d.drawString("AUDIO LEVEL", 12, 50);
-    drawMeterScaleLabels(16, kScreenW - 32, 148);
-    d.setTextColor(kDim, kBg);
-    if (!audioInputHasLine()) {
-      d.drawString("Mic in — GPIO8 is battery sense", 12, kScreenH - 14);
-    } else if (audioInputHasMic() && idleInput == AudioInput::Mic) {
-      d.drawString("Mic in — speaker monitor off", 12, kScreenH - 14);
-    } else {
-      d.drawString("Speaker: aim antenna by ear", 12, kScreenH - 14);
-    }
+    d.drawString(idleCapture ? "AUDIO LEVEL" : "STANDBY — MIC OFF", 12, 50);
+    drawMeterScaleLabels(16, kMeterW, 148);
     idleMeter.fill = -1;
     idleMeter.hold = -1;
     idlePct = -1;
     idleHoldPct = -1;
     idleClip = false;
-    idleMuteDrawn = !idleMuted;
-    idleVolDrawn = -1;
-    idleInputDrawnMic = idleInput != AudioInput::Mic;
+    idleBlDrawn = -1;
+    idleCaptureDrawn = !idleCapture;
     idleDrawn = true;
-    drawIdleMuteVolume(true);
+    drawBacklightSlider(true);
+    drawCaptureModeSwitch(true);
     markDirty();
   }
   const AudioLevels levels = audioLevels();
-  int pct = static_cast<int>(levels.peak * 100.f + 0.5f);
-  int holdPct = static_cast<int>(levels.hold * 100.f + 0.5f);
+  int pct = idleCapture ? static_cast<int>(levels.peak * 100.f + 0.5f) : 0;
+  int holdPct = idleCapture ? static_cast<int>(levels.hold * 100.f + 0.5f) : 0;
   if (pct < 0) {
     pct = 0;
   }
@@ -1172,35 +1494,49 @@ void drawIdle(bool full) {
     std::snprintf(buf, sizeof(buf), "%d%%", pct);
     d.fillRect(12, 64, 250, 34, kBg);
     d.setFont(&fonts::Font4);
-    d.setTextColor(levels.clip ? kRed : kText, kBg);
+    d.setTextColor((idleCapture && levels.clip) ? kRed : kText, kBg);
     d.drawString(buf, 12, 64);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
     char holdBuf[24];
     std::snprintf(holdBuf, sizeof(holdBuf), "pk %d%%", holdPct);
     d.drawString(holdBuf, 100, 78);
-    if (levels.clip) {
+    if (idleCapture && levels.clip) {
       d.setFont(&fonts::Font2);
       d.setTextColor(kRed, kBg);
       d.drawString("CLIP", 170, 76);
     }
     idlePct = pct;
     idleHoldPct = holdPct;
-    idleClip = levels.clip;
-    // Soft-rotate is costly — don't dirty every peak tick or present never
-    // idles and touch polling feels dead.
+    idleClip = idleCapture && levels.clip;
     static uint32_t meterDirtyAt = 0;
     if (static_cast<uint32_t>(millis() - meterDirtyAt) >= 120u) {
       meterDirtyAt = millis();
       markDirty();
     }
   }
-  drawMeter(16, 112, kScreenW - 32, 28, levels.peak, levels.hold, idleMeter);
-  drawIdleMuteVolume(false);
+  drawMeter(16, 112, kMeterW, 28, idleCapture ? levels.peak : 0.f, idleCapture ? levels.hold : 0.f,
+            idleMeter);
+  drawBacklightSlider(false);
+  drawCaptureModeSwitch(false);
   drawIdleHeaderIcons(false);
 }
 
-void setIdleVolumeFromX(int x) {
+void setIdleBrightnessFromX(int x) {
+  int v = ((x - kBlX) * 100) / kBlW;
+  if (v < 0) {
+    v = 0;
+  }
+  if (v > 100) {
+    v = 100;
+  }
+  if (v != idleBrightness) {
+    idleBrightness = v;
+    applyBrightness();
+  }
+}
+
+void setSettingsVolumeFromX(int x) {
   int v = ((x - kVolX) * 100) / kVolW;
   if (v < 0) {
     v = 0;
@@ -1211,6 +1547,7 @@ void setIdleVolumeFromX(int x) {
   if (v != idleVolume) {
     idleVolume = v;
     applyIdleMonitor();
+    idleVolDrawn = -1;
   }
 }
 
@@ -1224,36 +1561,53 @@ void pollIdleControls() {
   const int x = static_cast<int>(tx);
   const int y = static_cast<int>(ty);
   if (!down) {
-    if (wasDown && idleVolDragging) {
-      idleVolDragging = false;
-      // Prefs flush is deferred in uiLoop — NVS erase mid-touch wedged I2C.
+    if (wasDown && idleBlDragging) {
+      idleBlDragging = false;
     }
     wasDown = false;
     return;
   }
 
-  if (idleVolDragging || (y >= kVolY - 8 && y <= kVolY + kVolH + 8 && x >= kVolX - 8)) {
-    idleVolDragging = true;
-    setIdleVolumeFromX(x);
+#if defined(BOARD_HASYOND35)
+  if (!wasDown && x >= railX() && millis() - lastTapMs > 220) {
+    lastTapMs = millis();
+    if (railBattHit(x, y)) {
+      toggleBattDisplay();
+    } else {
+      selectRailTab(railTabAt(x, y));
+    }
+    wasDown = true;
+    return;
+  }
+  if (x >= railX()) {
+    wasDown = true;
+    return;
+  }
+#endif
+
+  if (idleBlDragging || (y >= kBlY - 8 && y <= kBlY + kBlH + 8 && x >= kBlX - 8 && x < contentW())) {
+    idleBlDragging = true;
+    setIdleBrightnessFromX(x);
     wasDown = true;
     return;
   }
 
   if (!wasDown && millis() - lastTapMs > 220) {
     lastTapMs = millis();
+#if !defined(BOARD_HASYOND35)
     if (x >= kScreenW - 40 && y <= 44) {
       enterSettings();
-    } else if (audioInputHasMic() && audioInputHasLine() && y >= kInSwY - 4 &&
-               y <= kInSwY + kInSwH + 8 && x >= kInSwX && x < kInSwX + kInSwW + 50) {
-      idleInput = (idleInput == AudioInput::Mic) ? AudioInput::Line : AudioInput::Mic;
-      audioSetInput(idleInput);
-      applyIdleMonitor();
-      // Defer NVS — flash erase during soft-rotate/present was a crash risk.
-      idleDrawn = false;
+      wasDown = true;
+      return;
+    }
+#endif
+    const int mx = modeTrackX();
+    if (y >= kModeY - 4 && y <= kModeY + kModeH + 8 && x >= mx - 70 && x <= mx + kModeW + 70) {
+      idleCapture = !idleCapture;
+      applyCaptureMode();
+      idleCaptureDrawn = !idleCapture;
+      idleDrawn = false;  // refresh STANDBY / AUDIO LEVEL label
       markDirty();
-    } else if (x >= kMuteX && x < kMuteX + 80 && y >= kMuteY - 4 && y < kMuteY + kMuteBox + 8) {
-      idleMuted = !idleMuted;
-      applyIdleMonitor();
     }
   }
   wasDown = true;
@@ -1302,10 +1656,18 @@ void rescanImages() {
 
 void drawSettingsChrome() {
   auto& d = draw();
+#if defined(BOARD_HASYOND35)
+  // Same shell as capture: shared header + rail; content swaps in place.
+  d.fillRect(0, 0, contentW(), kScreenH, kPanel);
+  idleSdReady = !storageReady();
+  idleGpsDrawn = -1;
+  drawIdleHeaderIcons(true);
+  drawSideRail(tab);
+#else
   constexpr uint16_t kTabRail = kBlack;
   constexpr uint16_t kTabOff = 0x2945;
   constexpr uint16_t kTabLine = kCyan;
-  const int labelPad[kTabCount] = {10, 16, 16, 4};  // Images/Files/Audio/Settings
+  const int labelPad[kTabCount] = {10, 16, 4};  // Images/Files/Settings
 
   d.fillScreen(kPanel);
   d.fillRect(0, 0, kScreenW, 36, kBg);
@@ -1341,18 +1703,74 @@ void drawSettingsChrome() {
   d.drawLine(sx + kTabW - 1, kTabY + 3, sx + kTabW - 4, kTabY, kTabLine);
   d.setTextColor(kText, kPanel);
   d.drawString(kTabLabels[sel], sx + labelPad[sel], kTabY + 8);
+#endif
   markDirty();
+}
+
+void drawSettingsInputSwitch() {
+  if (!audioInputHasMic() || !audioInputHasLine()) {
+    return;
+  }
+  auto& d = draw();
+  const bool mic = idleInput == AudioInput::Mic;
+  d.fillRect(kInSwX, kInSwY - 14, 200, kInSwH + 20, kPanel);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kPanel);
+  d.drawString("Mic", kInSwX, kInSwY - 12);
+  d.drawString("Line", kInSwX + kInSwW + 8, kInSwY - 12);
+  d.fillRoundRect(kInSwX, kInSwY, kInSwW, kInSwH, kInSwH / 2, mic ? kTeal : kCyan);
+  d.drawRoundRect(kInSwX, kInSwY, kInSwW, kInSwH, kInSwH / 2, kText);
+  const int knobX = mic ? (kInSwX + 2) : (kInSwX + kInSwW - kInSwKnob - 2);
+  d.fillRoundRect(knobX, kInSwY + 2, kInSwKnob, kInSwH - 4, (kInSwH - 4) / 2, kText);
+  d.setTextColor(kDim, kPanel);
+  d.drawString(mic ? "speaker off" : "monitor on", kInSwX + kInSwW + 10, kInSwY + 6);
+  idleInputDrawnMic = mic;
+}
+
+void drawSettingsMuteVolume(bool force) {
+  auto& d = draw();
+  const bool volLive = audioInputHasLine() && idleInput == AudioInput::Line && !idleMuted;
+  if (force || idleMuteDrawn != idleMuted) {
+    d.fillRect(kMuteX, kMuteY - 2, 90, kMuteBox + 6, kPanel);
+    d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, kText);
+    if (idleMuted) {
+      d.fillRect(kMuteX + 4, kMuteY + 4, kMuteBox - 8, kMuteBox - 8, kText);
+    }
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kText, kPanel);
+    d.drawString("Mute", kMuteX + kMuteBox + 6, kMuteY + 4);
+    idleMuteDrawn = idleMuted;
+    markDirty();
+  }
+  if (force || idleVolDrawn != idleVolume) {
+    d.fillRect(kVolX - 40, kVolY - 14, kVolW + 48, kVolH + 20, kPanel);
+    d.setFont(&fonts::Font0);
+    d.setTextColor(kDim, kPanel);
+    d.drawString("Vol", kVolX - 28, kVolY + 4);
+    d.drawRoundRect(kVolX, kVolY, kVolW, kVolH, 3, kDim);
+    const int fill = (idleVolume * (kVolW - 4)) / 100;
+    if (fill > 0) {
+      d.fillRoundRect(kVolX + 2, kVolY + 2, fill, kVolH - 4, 2, volLive ? kCyan : kDim);
+    }
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d", idleVolume);
+    d.setTextColor(kText, kPanel);
+    d.drawString(buf, kVolX + kVolW - 22, kVolY - 12);
+    idleVolDrawn = idleVolume;
+    markDirty();
+  }
 }
 
 void drawOptionsTab(bool full) {
   if (!full) {
+    drawSettingsMuteVolume(false);
     return;
   }
   auto& d = draw();
-  d.fillRect(0, kListTop - 2, kScreenW, kScreenH - (kListTop - 2), kPanel);
+  d.fillRect(0, kListTop - 2, contentW(), kScreenH - (kListTop - 2), kPanel);
   constexpr int kBox = 22;
   constexpr int kBoxX = 16;
-  constexpr int kBoxY = 96;
+  constexpr int kBoxY = 56;
   d.drawRoundRect(kBoxX, kBoxY, kBox, kBox, 3, kText);
   if (savePngAlso) {
     d.fillRoundRect(kBoxX + 4, kBoxY + 4, kBox - 8, kBox - 8, 2, kCyan);
@@ -1362,9 +1780,119 @@ void drawOptionsTab(bool full) {
   d.drawString("Also save PNG", kBoxX + kBox + 12, kBoxY + 2);
   d.setFont(&fonts::Font0);
   d.setTextColor(kDim, kPanel);
-  d.drawString("After each BMP, write a matching .png", kBoxX, kBoxY + 36);
-  d.drawString("in /sstv (same name). Remembers in NVS.", kBoxX, kBoxY + 52);
+  d.drawString("After each BMP, write a matching .png in /sstv.", kBoxX, kBoxY + 30);
+
+  if (audioInputHasLine()) {
+    d.setTextColor(kDim, kPanel);
+    d.drawString("Speaker monitor (line-in only)", kMuteX, kMuteY - 18);
+  } else {
+    d.setTextColor(kDim, kPanel);
+    d.drawString("Speaker (boot chirp / future TX)", kMuteX, kMuteY - 18);
+  }
+  idleMuteDrawn = !idleMuted;
+  idleVolDrawn = -1;
+  idleInputDrawnMic = idleInput != AudioInput::Mic;
+  drawSettingsInputSwitch();
+  drawSettingsMuteVolume(true);
+
+  const int btnW = contentW() - 32;
+  d.fillRoundRect(kMuteX, kChargeBtnY, btnW, kChargeBtnH, 6, kTeal);
+  d.setFont(&fonts::Font2);
+  d.setTextColor(kBlack, kTeal);
+  d.drawString("Charging mode", kMuteX + 12, kChargeBtnY + 8);
+  d.setFont(&fonts::Font0);
+  d.setTextColor(kDim, kPanel);
+  d.drawString("Screen/mic off — tap anywhere to wake", kMuteX, kChargeBtnY + kChargeBtnH + 6);
   markDirty();
+}
+
+void pollOptionsControls() {
+  uint16_t tx = 0;
+  uint16_t ty = 0;
+  const bool down = readTouch(tx, ty);
+  if (touchSuppressed(down)) {
+    return;
+  }
+  const int x = static_cast<int>(tx);
+  const int y = static_cast<int>(ty);
+  if (!down) {
+    if (wasDown && idleVolDragging) {
+      idleVolDragging = false;
+    }
+    wasDown = false;
+    return;
+  }
+
+#if defined(BOARD_HASYOND35)
+  if (!wasDown && x >= railX() && millis() - lastTapMs > 220) {
+    lastTapMs = millis();
+    if (railBattHit(x, y)) {
+      toggleBattDisplay();
+    } else {
+      selectRailTab(railTabAt(x, y));
+    }
+    wasDown = true;
+    return;
+  }
+  if (x >= railX()) {
+    wasDown = true;
+    return;
+  }
+#endif
+
+  if (idleVolDragging || (y >= kVolY - 8 && y <= kVolY + kVolH + 8 && x >= kVolX - 8 &&
+                          x < contentW())) {
+    idleVolDragging = true;
+    setSettingsVolumeFromX(x);
+    drawSettingsMuteVolume(false);
+    wasDown = true;
+    return;
+  }
+
+  if (!wasDown && millis() - lastTapMs > 220) {
+    lastTapMs = millis();
+#if !defined(BOARD_HASYOND35)
+    if (x >= kScreenW - 48 && y <= 40) {
+      enterIdle();
+      wasDown = true;
+      return;
+    }
+    if (y >= kTabY && y <= kTabSeam + 4) {
+      const Tab next = tabAtX(x);
+      if (next != tab) {
+        tab = next;
+        fileError[0] = 0;
+        deleteConfirm = false;
+        settingsDrawn = false;
+      }
+      wasDown = true;
+      return;
+    }
+#endif
+    constexpr int kBox = 22;
+    constexpr int kBoxX = 16;
+    constexpr int kBoxY = 56;
+    if (y >= kBoxY - 4 && y <= kBoxY + kBox + 8 && x >= kBoxX && x < contentW() - 16) {
+      savePngAlso = !savePngAlso;
+      settingsDrawn = false;
+      markDirty();
+    } else if (audioInputHasMic() && audioInputHasLine() && y >= kInSwY - 4 &&
+               y <= kInSwY + kInSwH + 8 && x >= kInSwX && x < kInSwX + kInSwW + 50) {
+      idleInput = (idleInput == AudioInput::Mic) ? AudioInput::Line : AudioInput::Mic;
+      audioSetInput(idleInput);
+      applyIdleMonitor();
+      settingsDrawn = false;
+      markDirty();
+    } else if (x >= kMuteX && x < kMuteX + 90 && y >= kMuteY - 4 && y < kMuteY + kMuteBox + 8) {
+      idleMuted = !idleMuted;
+      applyIdleMonitor();
+      drawSettingsMuteVolume(true);
+    } else if (y >= kChargeBtnY - 2 && y < kChargeBtnY + kChargeBtnH + 4 && x >= kMuteX &&
+               x < contentW() - 16) {
+      enterChargeMode();
+    }
+  }
+  wasDown = true;
 }
 
 uint16_t rgb888to565(uint8_t r, uint8_t g, uint8_t b) {
@@ -1734,47 +2262,6 @@ void pollImageViewerGesture() {
   }
 }
 
-void drawAudioTab(bool full) {
-  auto& d = draw();
-  if (full) {
-    audioMeter.fill = -1;
-    audioMeter.hold = -1;
-    audioPct = -1;
-    audioClip = false;
-    waveAt = 0;
-    d.setFont(&fonts::Font0);
-    d.setTextColor(kDim, kPanel);
-    d.drawString("Incoming audio", 10, 76);
-    d.drawString("Raise into yellow; lower if it clips.", 10, 220);
-    markDirty();
-  }
-  // Soft-rotate present is expensive — refresh the live meter ~4 Hz, not
-  // every waveform paint, or the settings page never sees touch again.
-  const uint32_t now = millis();
-  const bool tick = (waveAt == 0 || static_cast<int32_t>(now - waveAt) >= 250);
-  if (!tick && !full) {
-    return;
-  }
-  waveAt = now;
-  drawWaveform(10, 90, kScreenW - 20, 78);
-  const AudioLevels levels = audioLevels();
-  drawMeter(10, 178, kScreenW - 70, 22, levels.peak, levels.hold, audioMeter);
-  int pct = static_cast<int>(levels.peak * 100.f + 0.5f);
-  if (pct > 150) {
-    pct = 150;
-  }
-  pct &= ~3;
-  char buf[16];
-  std::snprintf(buf, sizeof(buf), "%d%%", pct);
-  d.setFont(&fonts::Font2);
-  d.setTextColor(levels.clip ? kRed : kText, kPanel);
-  d.fillRect(kScreenW - 56, 176, 50, 26, kPanel);
-  d.drawString(levels.clip ? "CLIP" : buf, kScreenW - 54, 180);
-  audioPct = pct;
-  audioClip = levels.clip;
-  markDirty();
-}
-
 void drawFileNameRow(lgfx::LovyanGFX& d, int idx, int y, int listX, int listW) {
   const bool sel = idx == fileSel;
   const int rowH = kListRowH - 2;
@@ -1820,7 +2307,7 @@ void clampListWindow() {
 
 void drawListTab(bool images) {
   auto& d = draw();
-  d.fillRect(0, kListTop - 2, kScreenW, kScreenH - (kListTop - 2), kPanel);
+  d.fillRect(0, kListTop - 2, contentW(), kScreenH - (kListTop - 2), kPanel);
   d.setFont(&fonts::Font2);
   if (!storageReady()) {
     d.setTextColor(kText, kPanel);
@@ -1918,12 +2405,11 @@ void drawSettings() {
     drawSettingsChrome();
     settingsDrawn = true;
   }
-  if (tab == Tab::Audio) {
-    drawAudioTab(fresh);
-  } else if (tab == Tab::Options) {
-    if (fresh) {
-      drawOptionsTab(true);
-    }
+#if defined(BOARD_HASYOND35)
+  drawRailBattery(false);
+#endif
+  if (tab == Tab::Options) {
+    drawOptionsTab(fresh);
   } else if (fresh) {
     drawListTab(tab == Tab::Images);
   }
@@ -2009,6 +2495,16 @@ void confirmDeleteSelected() {
 }
 
 void onListTap(int x, int y) {
+#if defined(BOARD_HASYOND35)
+  if (x >= railX()) {
+    if (railBattHit(x, y)) {
+      toggleBattDisplay();
+    } else {
+      selectRailTab(railTabAt(x, y));
+    }
+    return;
+  }
+#else
   if (x >= kScreenW - 48 && y <= 40) {
     enterIdle();
     return;
@@ -2023,6 +2519,7 @@ void onListTap(int x, int y) {
     }
     return;
   }
+#endif
   if (tab != Tab::Files && tab != Tab::Images) {
     return;
   }
@@ -2034,7 +2531,7 @@ void onListTap(int x, int y) {
   const int downY = listArrowDownY();
   const int actY = listActY();
 
-  if (x >= kBtnX - 2) {
+  if (x >= kBtnX - 2 && x < contentW()) {
     if (y >= upY && y < upY + kListArrowH) {
       moveListSel(-1);
       return;
@@ -2089,7 +2586,7 @@ void onListTap(int x, int y) {
 }
 
 int listArrowHitDir(int x, int y) {
-  if (x < kBtnX - 2 || fileCount <= 0) {
+  if (x < kBtnX - 2 || x >= contentW() || fileCount <= 0) {
     return 0;
   }
   const int upY = listArrowUpY();
@@ -2210,6 +2707,16 @@ void onTap(int x, int y) {
   }
   if (screen == Screen::Settings) {
     // Files/Images list input is handled by pollListGesture().
+#if defined(BOARD_HASYOND35)
+    if (x >= railX()) {
+      if (railBattHit(x, y)) {
+        toggleBattDisplay();
+      } else {
+        selectRailTab(railTabAt(x, y));
+      }
+      return;
+    }
+#else
     if (x >= kScreenW - 48 && y <= 40) {
       enterIdle();
       return;
@@ -2224,19 +2731,8 @@ void onTap(int x, int y) {
       }
       return;
     }
-    if (tab == Tab::Options) {
-      constexpr int kBox = 22;
-      constexpr int kBoxX = 16;
-      constexpr int kBoxY = 96;
-      // Checkbox or label row toggles the option.
-      if (y >= kBoxY - 4 && y <= kBoxY + kBox + 8 && x >= kBoxX && x < kScreenW - 16) {
-        savePngAlso = !savePngAlso;
-        saveIdleAudioPrefs();
-        settingsDrawn = false;
-      }
-      return;
-    }
-    return;
+#endif
+    return;  // Options handled by pollOptionsControls()
   }
   if (screen == Screen::View) {
     return;  // gestures handled in pollImageViewerGesture()
@@ -2244,8 +2740,7 @@ void onTap(int x, int y) {
   if (screen == Screen::Decode) {
     if (holding) {
       if (cameFromFile) {
-        enterSettings();
-        tab = Tab::Files;
+        enterSettings(Tab::Files);
       } else {
         enterIdle();
       }
@@ -2300,7 +2795,7 @@ void showSplash() {
   d.setFont(&fonts::Font0);
   d.setTextColor(kText, kSplashBg);
   d.setTextDatum(textdatum_t::bottom_center);
-  d.drawString("FW 2026-11-07b", cx, kScreenH - 6);
+  d.drawString("FW 2026-11-07g", cx, kScreenH - 6);
 #endif
 
   d.setTextDatum(textdatum_t::top_left);
@@ -2317,7 +2812,6 @@ void uiBegin() {
   ledSet(false, false, false);
   tft.init();
   tft.setRotation(kDisplayRotation);
-  tft.setBrightness(255);
   tft.setTextWrap(false);
   // CYD SPI needs byte-swap for pushImage; QSPI ST77922 does not.
   tft.setSwapBytes(
@@ -2357,6 +2851,7 @@ void uiBegin() {
   );
 
   loadIdleAudioPrefs();
+  applyBrightness();
 
 #if defined(BOARD_HASYOND35)
   boardTouchBegin();
@@ -2367,7 +2862,8 @@ void uiBegin() {
   const uint32_t splashAt = millis();
   // Always play the boot chirp on Hosyond so a muted NVS pref can't hide a
   // dead speaker path. Mute still gates live line-monitor afterwards.
-  Serial.printf("AUD prefs mute=%d vol=%d\n", idleMuted ? 1 : 0, idleVolume);
+  Serial.printf("AUD prefs mute=%d vol=%d capture=%d bl=%d\n", idleMuted ? 1 : 0, idleVolume,
+                idleCapture ? 1 : 0, idleBrightness);
   audioPlayRobot36Intro(idleVolume > 0 ? idleVolume : 70);
   // Intro is ~2 s; keep the splash up a moment after the audio tails off.
   const int32_t remain = 3000 - static_cast<int32_t>(millis() - splashAt);
@@ -2393,14 +2889,25 @@ void uiPollSerial() {
 }
 
 void uiLoop() {
-#if defined(BOARD_HASYOND35)
-  // Flush deferred audio prefs once per second while idle (not mid-tap).
+  if (screen == Screen::Charge) {
+    uiPollSerial();
+    // Sparse battery sample only — skip GPS/SD/UI present while sleeping.
+    static uint32_t batAt = 0;
+    if (static_cast<uint32_t>(millis() - batAt) > 5000u) {
+      batAt = millis();
+      batteryPoll();
+    }
+    pollChargeMode();
+    return;
+  }
+
+  // Flush deferred prefs once per second while not mid-tap.
   static uint32_t prefsAt = 0;
-  if (screen == Screen::Idle && !wasDown && static_cast<uint32_t>(millis() - prefsAt) > 1000u) {
+  if (!wasDown && !idleVolDragging && !idleBlDragging &&
+      static_cast<uint32_t>(millis() - prefsAt) > 1000u) {
     prefsAt = millis();
     saveIdleAudioPrefs();
   }
-#endif
   uiPollSerial();
 
   gpsPoll();
@@ -2423,6 +2930,8 @@ void uiLoop() {
     pollIdleControls();
   } else if (screen == Screen::Settings && (tab == Tab::Files || tab == Tab::Images)) {
     pollListGesture();
+  } else if (screen == Screen::Settings && tab == Tab::Options) {
+    pollOptionsControls();
   } else {
     int x = 0;
     int y = 0;
@@ -2461,8 +2970,7 @@ void uiLoop() {
   if (holding && !offline.running() && static_cast<int32_t>(millis() - holdUntil) >= 0) {
     holding = false;
     if (cameFromFile) {
-      tab = Tab::Files;
-      enterSettings();
+      enterSettings(Tab::Files);
     } else {
       enterIdle();
     }
