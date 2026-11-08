@@ -517,4 +517,8 @@ bool audioInputHasMic() {
   return false;
 }
 
+bool audioInputHasLine() {
+  return true;
+}
+
 #endif  // !BOARD_HASYOND35

@@ -1,4 +1,5 @@
 #include "audio_in.hpp"
+#include "battery.hpp"
 #include "config.h"
 #include "gps_clock.hpp"
 #include "pipeline.hpp"
@@ -22,7 +23,7 @@ void setup() {
   Serial.println();
   Serial.println("CYD-SSTV");
   // Bump when diagnosing "did flash take?" — also drawn on splash.
-  Serial.println("FW hosyond-2026-10-30p  save partials again");
+  Serial.println("FW hosyond-2026-11-07b  battery damp");
   Serial.println("serial ready — type f / s / x");
 
   WiFi.mode(WIFI_OFF);
@@ -34,6 +35,7 @@ void setup() {
 #if defined(BOARD_HASYOND35)
   // Codec I2S must be up before splash tones (no classic DAC).
   audioBegin();
+  batteryBegin();
   uiBegin();
 #else
   // Splash plays Robot 36 intro on the DAC alone. Start I2S ADC only after

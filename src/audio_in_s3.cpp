@@ -7,7 +7,6 @@
 
 #include <Arduino.h>
 #include <Wire.h>
-#include <driver/adc.h>
 #include <driver/i2s.h>
 
 #include <cmath>
@@ -381,9 +380,7 @@ void audioBegin() {
   Wire.begin(kPinI2cSda, kPinI2cScl, 400000);
   es8311Begin();
 
-  // Line-in ADC on GPIO8 (shared with battery sense pad).
-  adc1_config_width(ADC_WIDTH_BIT_12);
-  adc1_config_channel_atten(ADC1_CHANNEL_7, ADC_ATTEN_DB_12);  // GPIO8 = ADC1_CH7 on S3
+  // GPIO8 is battery ADC now (see battery.cpp) — mic-only via ES8311 I2S.
 
   i2s_config_t cfg = {};
   cfg.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_TX);
@@ -443,6 +440,10 @@ void audioSetMonitor(bool enabled, int volumePct) {
 }
 
 void audioSetInput(AudioInput input) {
+  // No line-in pin — GPIO8 is the battery divider.
+  if (input != AudioInput::Mic) {
+    input = AudioInput::Mic;
+  }
   portENTER_CRITICAL(&gMux);
   gInput = input;
   // Fresh envelope after a source change so the meter doesn't stick.
@@ -454,12 +455,8 @@ void audioSetInput(AudioInput input) {
   gHoldHistIdx = 0;
   std::memset(gHoldHist, 0, sizeof(gHoldHist));
   portEXIT_CRITICAL(&gMux);
-  if (input == AudioInput::Mic) {
-    audioSetMonitor(false, gMonitorVol);
-    Serial.println("AUD input=mic (speaker monitor off)");
-  } else {
-    Serial.println("AUD input=line");
-  }
+  audioSetMonitor(false, gMonitorVol);
+  Serial.println("AUD input=mic (speaker monitor off)");
 }
 
 AudioInput audioGetInput() {
@@ -470,6 +467,10 @@ bool audioInputHasMic() {
   return true;
 }
 
+bool audioInputHasLine() {
+  return false;
+}
+
 void audioTask(void*) {
   static int16_t i2sBuf[512];
   for (;;) {
@@ -478,37 +479,23 @@ void audioTask(void*) {
     SstvDecoder& decoder = pipelineDecoder();
     const uint32_t nowMs = millis();
 
-    // Always drain I2S RX — duplex stays armed for the ES8311. Skipping reads
-    // in Line mode overflowed the DMA queue and rebooted on the next Mic switch.
+    // Always drain I2S RX — duplex stays armed for the ES8311.
     size_t bytes = 0;
     const esp_err_t err =
         i2s_read(I2S_NUM_0, i2sBuf, sizeof(i2sBuf), &bytes, pdMS_TO_TICKS(20));
-
-    if (input == AudioInput::Mic) {
-      if (err != ESP_OK || bytes < sizeof(int16_t) * 2) {
-        continue;
-      }
-      const int frames = static_cast<int>(bytes / (sizeof(int16_t) * 2));
-      for (int i = 0; i < frames; ++i) {
-        // ES8311 is mono; slot can land on L or R depending on WS. Take the
-        // louder of the two so a quiet/zero slot doesn't starve the meter.
-        const int16_t l = i2sBuf[i * 2];
-        const int16_t r = i2sBuf[i * 2 + 1];
-        const int16_t al = l >= 0 ? l : static_cast<int16_t>(-l);
-        const int16_t ar = r >= 0 ? r : static_cast<int16_t>(-r);
-        processSample(static_cast<float>(ar > al ? r : l), live, decoder, nowMs);
-      }
-    } else {
-      // Line-in: ADC1_CH7 (GPIO8). Pace from how many I2S frames we just
-      // drained so wall-clock stays near Fs without a tight micros spin.
-      const int frames =
-          (err == ESP_OK && bytes >= sizeof(int16_t) * 2)
-              ? static_cast<int>(bytes / (sizeof(int16_t) * 2))
-              : 64;
-      for (int n = 0; n < frames; ++n) {
-        const int raw = adc1_get_raw(ADC1_CHANNEL_7);
-        processSample(static_cast<float>(raw), live, decoder, nowMs);
-      }
+    (void)input;
+    if (err != ESP_OK || bytes < sizeof(int16_t) * 2) {
+      continue;
+    }
+    const int frames = static_cast<int>(bytes / (sizeof(int16_t) * 2));
+    for (int i = 0; i < frames; ++i) {
+      // ES8311 is mono; slot can land on L or R depending on WS. Take the
+      // louder of the two so a quiet/zero slot doesn't starve the meter.
+      const int16_t l = i2sBuf[i * 2];
+      const int16_t r = i2sBuf[i * 2 + 1];
+      const int16_t al = l >= 0 ? l : static_cast<int16_t>(-l);
+      const int16_t ar = r >= 0 ? r : static_cast<int16_t>(-r);
+      processSample(static_cast<float>(ar > al ? r : l), live, decoder, nowMs);
     }
 
     publishLevels(gPeak, gHold, gRms, static_cast<int32_t>(nowMs - gClipUntil) < 0);
@@ -561,10 +548,9 @@ void audioTask(void*) {
       gLogAt = nowMs;
     }
     if (static_cast<uint32_t>(nowMs - gLogAt) >= 500u) {
-      Serial.printf("AUD %s dc=%.0f raw=%d..%d last=%d pk=%.0f peak=%.0f%% hold=%.0f%% fs=%.0f%s\n",
-                    input == AudioInput::Mic ? "mic" : "line", gDc, gLogRawMin, gLogRawMax,
-                    gLogRawLast, gLogCenMax, gPeak * 100.f, gHold * 100.f, gRateHz,
-                    gClip ? " CLIP" : "");
+      Serial.printf("AUD mic dc=%.0f raw=%d..%d last=%d pk=%.0f peak=%.0f%% hold=%.0f%% fs=%.0f%s\n",
+                    gDc, gLogRawMin, gLogRawMax, gLogRawLast, gLogCenMax, gPeak * 100.f, gHold * 100.f,
+                    gRateHz, gClip ? " CLIP" : "");
       gLogRawMin = 32767;
       gLogRawMax = -32768;
       gLogCenMax = 0.f;

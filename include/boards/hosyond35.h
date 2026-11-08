@@ -35,9 +35,9 @@ static constexpr int kPinI2sDout = 15;  // ESP → codec DAC
 static constexpr int kPinI2sDin = 16;   // codec ADC → ESP
 static constexpr int kPinPaEnable = 1;
 
-// Line-in: reuse battery ADC pad (GPIO8) when not monitoring the cell.
-// Mic uses the ES8311 MEMS path. Free header GPIOs 45/46 are not ADC-capable.
-static constexpr int kPinLineIn = 8;
+// Battery sense (÷2 divider into ADC). Was briefly used as line-in; mic is the
+// only audio capture path (ES8311 MEMS). Header GPIOs 45/46 are not ADC-capable.
+static constexpr int kPinLineIn = -1;
 static constexpr int kPinBatteryAdc = 8;
 
 // GPS on expansion header (strapping pins — leave floating at boot).

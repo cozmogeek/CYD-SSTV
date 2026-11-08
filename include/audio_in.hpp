@@ -32,7 +32,8 @@ void audioSetMonitor(bool enabled, int volumePct);
 // Capture source. Default Mic on Hosyond, Line on CYD.
 void audioSetInput(AudioInput input);
 AudioInput audioGetInput();
-bool audioInputHasMic();  // false on CYD
+bool audioInputHasMic();   // false on CYD
+bool audioInputHasLine();  // false on Hosyond (GPIO8 is battery sense)
 
 // Blocking Robot 36 VIS lead-in on the speaker (splash). volumePct 0–100.
 void audioPlayRobot36Intro(int volumePct);

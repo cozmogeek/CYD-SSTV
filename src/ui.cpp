@@ -1,6 +1,7 @@
 #include "lgfx_board.hpp"
 
 #include "audio_in.hpp"
+#include "battery.hpp"
 #if defined(BOARD_HASYOND35)
 #include "board_touch.hpp"
 #endif
@@ -181,6 +182,7 @@ int idleHoldPct = -1;
 bool idleClip = false;
 bool idleSdReady = false;
 int idleGpsDrawn = -1;  // -1 unknown; 0 none / 1 link / 2 fix
+int idleBattDrawn = -1;  // -1 unknown; else percent 0–100, or -2 absent
 bool idleMuted = false;
 int idleVolume = 55;  // 0–100; amp is hot, default mid
 bool idleVolDragging = false;
@@ -206,8 +208,10 @@ void loadIdleAudioPrefs() {
   if (idleVolume > 100) {
     idleVolume = 100;
   }
-  if (audioInputHasMic()) {
+  if (audioInputHasMic() && audioInputHasLine()) {
     idleInput = (in == 1) ? AudioInput::Line : AudioInput::Mic;
+  } else if (audioInputHasMic()) {
+    idleInput = AudioInput::Mic;
   } else {
     idleInput = AudioInput::Line;
   }
@@ -515,6 +519,34 @@ void drawSatIcon(int cx, int cy, uint16_t color) {
   d.drawLine(cx + 1, cy - 4, cx + 2, cy - 5, color);
 }
 
+// Battery body + nub; fill width tracks percent. Label drawn by caller.
+void drawBattIcon(int cx, int cy, int pct, uint16_t outline, uint16_t fill) {
+  auto& d = draw();
+  constexpr int kW = 18;
+  constexpr int kH = 10;
+  const int x0 = cx - kW / 2;
+  const int y0 = cy - kH / 2;
+  d.drawRoundRect(x0, y0, kW, kH, 1, outline);
+  d.fillRect(x0 + kW, y0 + 2, 2, kH - 4, outline);  // positive nub
+  int inner = (kW - 4) * pct / 100;
+  if (pct > 0 && inner < 1) {
+    inner = 1;
+  }
+  if (inner > 0) {
+    d.fillRect(x0 + 2, y0 + 2, inner, kH - 4, fill);
+  }
+}
+
+uint16_t battUiColor(int pct) {
+  if (pct <= 15) {
+    return kRed;
+  }
+  if (pct <= 35) {
+    return kYellow;
+  }
+  return kGreen;
+}
+
 int gpsUiState() {
   int y, mo, d, h, mi, s;
   if (gpsClock(y, mo, d, h, mi, s)) {
@@ -536,23 +568,38 @@ uint16_t gpsUiColor(int state) {
   return kRed;
 }
 
-// Top-right status: [GPS sat] [SD?] [gear]. Gear always at the end.
+// Top-right status: [batt %] [GPS sat] [SD?] [gear]. Gear always at the end.
 void drawIdleHeaderIcons(bool force) {
   auto& d = draw();
   constexpr int kGearX = kScreenW - 20;
   constexpr int kGearY = 20;
   constexpr int kSdX = kScreenW - 48;
   constexpr int kGpsX = kScreenW - 76;
+  constexpr int kBattIconX = kScreenW - 118;
+  constexpr int kBattPctX = kScreenW - 152;
   constexpr int kIconY = 20;
 
   const bool sd = storageReady();
   const int gps = gpsUiState();
-  if (!force && sd == idleSdReady && gps == idleGpsDrawn) {
+  const int batt = batteryAvailable() ? batteryPercent() : -2;
+  if (!force && sd == idleSdReady && gps == idleGpsDrawn && batt == idleBattDrawn) {
     return;
   }
 
-  // Clear the whole strip left of the gear, then redraw.
-  d.fillRect(kScreenW - 96, 4, 72, 34, kBg);
+  // Clear the strip covering batt + gps + sd.
+  d.fillRect(kScreenW - 168, 4, 144, 34, kBg);
+  if (batt >= 0) {
+    const uint16_t col = battUiColor(batt);
+    drawBattIcon(kBattIconX, kIconY, batt, col, col);
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%d%%", batt);
+    d.setFont(&fonts::Font0);
+    d.setTextColor(col, kBg);
+    d.setTextDatum(textdatum_t::middle_right);
+    d.drawString(buf, kBattIconX - 12, kIconY);
+    d.setTextDatum(textdatum_t::top_left);
+    (void)kBattPctX;
+  }
   drawSatIcon(kGpsX, kIconY, gpsUiColor(gps));
   if (sd) {
     drawSdIcon(kSdX, kIconY, kText);
@@ -560,6 +607,7 @@ void drawIdleHeaderIcons(bool force) {
   drawGear(kGearX, kGearY, kText);
   idleSdReady = sd;
   idleGpsDrawn = gps;
+  idleBattDrawn = batt;
   markDirty();
 }
 
@@ -1004,7 +1052,7 @@ constexpr int kInSwH = 22;
 constexpr int kInSwKnob = 18;
 
 void drawIdleInputSwitch(bool force) {
-  if (!audioInputHasMic()) {
+  if (!audioInputHasMic() || !audioInputHasLine()) {
     return;
   }
   const bool mic = idleInput == AudioInput::Mic;
@@ -1032,7 +1080,7 @@ void drawIdleInputSwitch(bool force) {
 void drawIdleMuteVolume(bool force) {
   auto& d = draw();
   drawIdleInputSwitch(force);
-  const bool speakerLive = idleInput == AudioInput::Line;
+  const bool speakerLive = audioInputHasLine() && idleInput == AudioInput::Line;
   if (force || idleMuteDrawn != idleMuted) {
     d.fillRect(kMuteX, kMuteY - 2, 84, kMuteBox + 6, kBg);
     d.drawRect(kMuteX, kMuteY, kMuteBox, kMuteBox, speakerLive ? kText : kDim);
@@ -1076,13 +1124,16 @@ void drawIdle(bool full) {
     d.drawString("by KM7DOS", 12, 28);
     idleSdReady = !storageReady();  // force icon redraw
     idleGpsDrawn = -1;
+    idleBattDrawn = -1;
     drawIdleHeaderIcons(true);
     d.setFont(&fonts::Font0);
     d.setTextColor(kDim, kBg);
     d.drawString("AUDIO LEVEL", 12, 50);
     drawMeterScaleLabels(16, kScreenW - 32, 148);
     d.setTextColor(kDim, kBg);
-    if (audioInputHasMic() && idleInput == AudioInput::Mic) {
+    if (!audioInputHasLine()) {
+      d.drawString("Mic in — GPIO8 is battery sense", 12, kScreenH - 14);
+    } else if (audioInputHasMic() && idleInput == AudioInput::Mic) {
       d.drawString("Mic in — speaker monitor off", 12, kScreenH - 14);
     } else {
       d.drawString("Speaker: aim antenna by ear", 12, kScreenH - 14);
@@ -1192,8 +1243,8 @@ void pollIdleControls() {
     lastTapMs = millis();
     if (x >= kScreenW - 40 && y <= 44) {
       enterSettings();
-    } else if (audioInputHasMic() && y >= kInSwY - 4 && y <= kInSwY + kInSwH + 8 && x >= kInSwX &&
-               x < kInSwX + kInSwW + 50) {
+    } else if (audioInputHasMic() && audioInputHasLine() && y >= kInSwY - 4 &&
+               y <= kInSwY + kInSwH + 8 && x >= kInSwX && x < kInSwX + kInSwW + 50) {
       idleInput = (idleInput == AudioInput::Mic) ? AudioInput::Line : AudioInput::Mic;
       audioSetInput(idleInput);
       applyIdleMonitor();
@@ -2249,7 +2300,7 @@ void showSplash() {
   d.setFont(&fonts::Font0);
   d.setTextColor(kText, kSplashBg);
   d.setTextDatum(textdatum_t::bottom_center);
-  d.drawString("FW 2026-10-30p", cx, kScreenH - 6);
+  d.drawString("FW 2026-11-07b", cx, kScreenH - 6);
 #endif
 
   d.setTextDatum(textdatum_t::top_left);
@@ -2353,6 +2404,7 @@ void uiLoop() {
   uiPollSerial();
 
   gpsPoll();
+  batteryPoll();
 
   // No CD pin on the CYD — poll SPI to notice insert/remove.
   if (storagePoll(!offline.running())) {
